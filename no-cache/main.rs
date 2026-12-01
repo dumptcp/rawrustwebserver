@@ -2183,7 +2183,7 @@ fn raise_nofile() {
     {
         match rlimit::increase_nofile_limit(rlimit::INFINITY) {
             Ok(n) => {
-                if n >= rlimit::INFINITY {
+                if n == rlimit::INFINITY {
                     println!("open file limit: unlimited");
                 } else {
                     println!("open file limit: {n}");
