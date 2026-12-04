@@ -1,38 +1,8 @@
-//! rawstatic: dumptcp/rustwebserver's behaviour on a purpose-built
-//! HTTP/1.1 engine instead of a framework.
-//!
-//! * one current-thread Tokio runtime per core, each with its own SO_REUSEPORT
-//!   listener (the layout of HttpArena's fastest Rust engine entry);
-//! * requests parsed with `httparse`, the fuzzed parser hyper itself uses;
-//! * every 200/304/404 response head is built once per file and per encoding, and
-//!   rebuilt when the background recompression swaps in smaller bodies, so a request
-//!   only appends the Date line;
-//! * file bodies go out with writev straight from the shared `Bytes`, no per-connection copy.
-//! * file bodies and their pre-compressed copies stay in RAM only while they fit in
-//!   `CACHE_MEMORY` (default: a quarter of usable memory). Anything past that is
-//!   streamed from disk, so a site larger than RAM still starts.
-//!
-//! Anything with a request body (Content-Length > 0 or Transfer-Encoding) is answered
-//! and the connection closed, so a body can never be misread as the next request.
-
-// ================================================================ settings
-// Version: cache-1-minute-no-compression (HTML cached for 1 minute, other files for a year, no compression).
-// This block is the only difference between the eight versions of this server; it
-// matches what the actix version in the same folder of dumptcp/rustwebserver sends.
-
-/// Keep a gzip copy and a Brotli copy of every text file. Brotli is sent when the
-/// request accepts it, gzip when the request accepts gzip but not Brotli, and the
-/// original otherwise. Responses that can vary this way send `Vary: Accept-Encoding`.
 const COMPRESSION: bool = false;
-/// Send an ETag with every file and answer 304 Not Modified while it still matches.
 const ETAGS: bool = true;
-/// Cache-Control for .html / .htm files, and for every other file.
 const HTML_CACHE_CONTROL: &str = "public, max-age=60";
 const ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
-/// Add `no-transform` only to file types that are already compressed (images, fonts,
-/// video, ...), so Cloudflare can still compress text files itself.
 const NO_TRANSFORM_ONLY_FOR_PRECOMPRESSED_TYPES: bool = true;
-/// Cache-Control for redirects, and for 404 / 405 / 416 responses.
 const REDIRECT_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const ERROR_CACHE_CONTROL: &str = "no-store";
 
@@ -69,44 +39,22 @@ static KEEP_ALIVE_SECS: AtomicU64 = AtomicU64::new(120);
 const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_IN_MEMORY: usize = 2 * 1024 * 1024;
-/// An unfinished request head this long gets 431 (actix's limit, MAX_BUFFER_SIZE).
 const MAX_HEAD: usize = 128 * 1024;
-const MAX_HEADERS: usize = 96; // actix's limit; more gets 431
-/// While a request is in progress, spare buffer capacity above this is dropped
-/// so one large header cannot pin that memory for the rest of the connection.
-/// An idle connection drops both buffers to zero instead.
+const MAX_HEADERS: usize = 96;
 const CONN_BUF_KEEP: usize = 8 * 1024;
-/// Kernel cap on unsent bytes per socket (`TCP_NOTSENT_LOWAT`). A stalled reader
-/// then cannot pin a large kernel send buffer. Linux only; other systems have
-/// no equivalent that this server sets.
 #[cfg(target_os = "linux")]
 const NOTSENT_LOWAT: u32 = 16 * 1024;
-/// Header-only replies (304, HEAD) flush once this much is pending, so a pipeline
-/// cannot grow the connection buffer without bound. File bodies are not copied here.
 const FLUSH_AT: usize = 8 * 1024;
-/// Close a keep-alive connection after this many responses. A client that never
-/// goes idle would otherwise hold its slot until the process exits.
 const MAX_KEEPALIVE_REQUESTS: usize = 100_000;
-/// How long a shutdown waits for in-flight responses (actix's default shutdown_timeout).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-/// Freed compression memory is handed back to the OS after this much is replaced.
 const RETURN_MEMORY_EVERY: usize = 16 * 1024 * 1024;
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
-/// Highest open-connection count since the last `malloc_trim`.
 static PEAK_SINCE_TRIM: AtomicUsize = AtomicUsize::new(0);
-/// Unfinished-header bytes currently held beyond the normal per-connection buffers.
 static HEAD_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// Global cap for `HEAD_BYTES`. Over it, the connection gets 431 and is closed.
 static HEAD_BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// Memory this process can use: the smaller of physical RAM and this process's
-/// cgroup limit. RAM is `MemTotal` on Linux, `sysctl` on macOS and the BSDs,
-/// and `GlobalMemoryStatusEx` on Windows. The cgroup limit is v2 `memory.max`
-/// (this cgroup and its parents), or, when that file is absent, v1
-/// `memory.limit_in_bytes`. A v1 "unlimited" sentinel (a value near 2^63) is
-/// ignored. When RAM cannot be read, fall back to 1 GiB and no cgroup cap.
 fn usable_memory() -> usize {
     mem_total().unwrap_or(1 << 30).min(cgroup_memory_limit())
 }
@@ -131,7 +79,6 @@ fn platform_mem_total() -> Option<usize> {
     target_os = "netbsd"
 ))]
 fn platform_mem_total() -> Option<usize> {
-    // macOS reports `hw.memsize`; the BSDs report `hw.physmem`. Both are bytes.
     sysctl_usize("hw.memsize").or_else(|| sysctl_usize("hw.physmem"))
 }
 
@@ -202,9 +149,6 @@ fn platform_mem_total() -> Option<usize> {
     None
 }
 
-/// Smallest numeric `memory.max` from this process's cgroup up through its
-/// parents (`max` means unlimited). If that path cannot be read, the cgroup
-/// root file, then the v1 limit, then unlimited.
 fn cgroup_memory_limit() -> usize {
     self_cgroup_memory_limit()
         .or_else(|| memory_max_file(Path::new("/sys/fs/cgroup/memory.max")))
@@ -212,7 +156,6 @@ fn cgroup_memory_limit() -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Smallest `memory.max` for the cgroup named by the `0::/path` line of `/proc/self/cgroup`.
 fn self_cgroup_memory_limit() -> Option<usize> {
     let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let rel = text.lines().find_map(|line| line.strip_prefix("0::"))?;
@@ -252,15 +195,12 @@ fn memory_max_file(path: &Path) -> Option<usize> {
     }
 }
 
-/// v1 `memory.limit_in_bytes`, used when cgroup v2 `memory.max` is not present.
-/// The huge sentinel v1 writes for "unlimited" (near 2^63) is ignored.
 fn cgroup_v1_memory_limit() -> Option<usize> {
     let text = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes").ok()?;
     let n: u64 = text.trim().parse().ok()?;
     finite_cgroup_limit(n)
 }
 
-/// `None` for cgroup v1's unlimited sentinel. Real limits are far below 2^62.
 fn finite_cgroup_limit(n: u64) -> Option<usize> {
     if n >= 1 << 62 {
         None
@@ -269,10 +209,8 @@ fn finite_cgroup_limit(n: u64) -> Option<usize> {
     }
 }
 
-/// Bytes of one connection's unfinished request head that sit past the normal buffers.
 struct HeadCharge(usize);
 impl HeadCharge {
-    /// Count `want` bytes against the global budget. False leaves the charge unchanged.
     fn set(&mut self, want: usize) -> bool {
         if want > self.0 {
             let extra = want - self.0;
@@ -296,8 +234,6 @@ impl Drop for HeadCharge {
 
 struct Counted;
 impl Counted {
-    /// `None` means no cap. The count still tracks open connections for shutdown
-    /// and for returning freed memory to the system.
     fn try_new(max: Option<usize>) -> Option<Self> {
         loop {
             let n = OPEN_CONNECTIONS.load(Ordering::SeqCst);
@@ -335,16 +271,12 @@ const SECURITY: &[(&str, &str)] = &[
     ("cross-origin-resource-policy", "same-origin"),
 ];
 
-// ---------------------------------------------------------------- from rustwebserver main.rs
-
 const BROTLI_FAST: u32 = 6;
 const BROTLI_BEST: u32 = 11;
 const BROTLI_MIN_WINDOW: u32 = 16;
 const BROTLI_MAX_WINDOW: u32 = 22;
 const GZIP_FAST: u32 = 6;
 const GZIP_BEST: u32 = 9;
-/// Pick-table slots: identity, gzip, Brotli. A request that accepts both compressed
-/// forms gets Brotli.
 const ACCEPT_IDENTITY: usize = 0;
 const ACCEPT_GZIP: usize = 1;
 const ACCEPT_BR: usize = 2;
@@ -532,9 +464,6 @@ fn gzip_of(b: &[u8], level: u32) -> Option<Vec<u8>> {
     w.finish().ok()
 }
 
-/// Gzip and Brotli copies that are smaller than `body` and still fit in the cache
-/// budget. Brotli is reserved first. Gzip is kept only with the room that is left.
-/// Byte ranges stay available when neither copy is kept.
 fn compressed_copies(
     body: &[u8],
     ctype: &str,
@@ -623,7 +552,6 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// `needle` must be lowercase.
 fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
@@ -659,7 +587,6 @@ fn env_usize(key: &str, fallback: usize) -> usize {
     }
 }
 
-/// `MAX_CONNECTIONS`: unset or 0 means no cap. Any other number is the cap.
 fn env_max_connections() -> Option<usize> {
     match std::env::var("MAX_CONNECTIONS") {
         Ok(v) if !v.is_empty() => {
@@ -694,8 +621,6 @@ fn env_bytes(key: &str, fallback: usize) -> usize {
     }
 }
 
-/// A byte count: a decimal number, or the same with a 1024-based suffix
-/// (`K`, `M`, `G`, `T`). A trailing `B` or `iB` is accepted (`512M`, `512MB`, `2G`).
 fn parse_byte_size(raw: &str) -> Result<usize, String> {
     let s = raw.trim();
     let digits = s.bytes().take_while(u8::is_ascii_digit).count();
@@ -738,16 +663,12 @@ fn fmt_bytes(n: u64) -> String {
     }
 }
 
-// ---------------------------------------------------------------- prebuilt files
-
 #[derive(Clone)]
 struct Variant {
     body: Bytes,
     enc: Option<&'static str>,
-    /// Everything up to and including "date: " for a 200 (or 404 for 404.html).
     head: Bytes,
 }
-/// [identity, gzip, Brotli]. Brotli wins when the request accepts it.
 type PickTable = [Variant; 3];
 
 struct File {
@@ -759,14 +680,10 @@ struct File {
     size: usize,
     pick: ArcSwap<PickTable>,
     ranges: bool,
-    /// Prebuilt 304 head up to "date: ".
     not_modified: Bytes,
     is_404_page: bool,
 }
 
-/// FxHash: a few multiplies per lookup instead of SipHash's rounds. Every key is a
-/// path from `www`, chosen by the site owner, so there is no hash flooding to defend
-/// against; requests only look keys up.
 #[derive(Default)]
 struct FxHasher(u64);
 impl FxHasher {
@@ -798,12 +715,8 @@ impl Hasher for FxHasher {
     }
 }
 
-/// Keyed by path inside `www`. Every folder with an index.html is also listed under
-/// its own path ("" for the top, "docs/" for docs/index.html), sharing the same File,
-/// so `/` and `/docs/` are found without building a key per request.
 type Files = HashMap<String, Arc<File>, BuildHasherDefault<FxHasher>>;
 
-/// Whether `key` is a folder entry added by `load` rather than a file of its own.
 fn is_folder_key(key: &str) -> bool {
     key.is_empty() || key.ends_with('/')
 }
@@ -823,8 +736,6 @@ fn status_line(h: &mut Vec<u8>, code: StatusCode) {
     h.extend_from_slice(b"\r\n");
 }
 
-/// Headers of a full-file response, in the original's order, without the status line,
-/// Content-Length or Date. `is_404_page` uses the original's not_found() header set.
 fn file_headers(h: &mut Vec<u8>, f: &File, enc: Option<&str>, content_range: Option<&str>) {
     if f.is_404_page {
         push_header(h, "cache-control", ERROR_CACHE_CONTROL);
@@ -909,8 +820,6 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
         disk_files: 0,
         disk_bytes: 0,
     };
-    // Bytes of file bodies and kept pre-compressed copies. The 404 alias and
-    // folder keys added below share those bodies and are not counted again.
     let mut used: usize = 0;
     let walker = walkdir_files(root);
     for (rel, path) in walker {
@@ -930,8 +839,6 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
         let too_big = meta_len.is_some_and(|n| n > max_in_memory as u64);
         let remaining = cache_memory.saturating_sub(used);
         let over_budget = meta_len.is_some_and(|n| n > remaining as u64);
-        // Unknown length is streamed from disk too: reading it whole is how a
-        // site larger than RAM used to get the process killed.
         let (body, disk_path, size, etag_hash, gz, br) =
             if too_big || over_budget || meta_len.is_none() {
                 let Ok((hash, size)) = hash_file(&path) else {
@@ -989,11 +896,9 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
             not_modified: Bytes::from(nm),
             is_404_page: false,
         };
-        // The 404 page is served under every missing path; its own URL still gets a 200.
         f.pick = ArcSwap::from_pointee(pick_table(&f, gz, br));
         files.insert(rel, Arc::new(f));
     }
-    // The alias is not a separate file: it shares 404.html's body (and its bytes).
     if let Some(f) = files.get("404.html") {
         let mut page = File {
             ctype: f.ctype.clone(),
@@ -1024,13 +929,10 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
     (files, stats)
 }
 
-/// Key no request path can produce (requests always decode from a path starting '/').
 const NOT_FOUND_KEY: &str = "\x00404";
 
 fn walkdir_files(root: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
-    // `at_root` is only the site root, so `/.well-known/` is served and every
-    // other dotfile or dot-directory is skipped.
     let mut stack = vec![(root.to_path_buf(), true)];
     while let Some((dir, at_root)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -1043,9 +945,6 @@ fn walkdir_files(root: &Path) -> Vec<(String, PathBuf)> {
                 continue;
             }
             let p = e.path();
-            // file_type() does not follow symlinks, so a symlink is neither a
-            // plain file nor a directory and is skipped. A link cannot make the
-            // server read a path outside ROOT.
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
                 stack.push((p, false));
@@ -1110,12 +1009,9 @@ fn recompress(files: &Files) {
             });
         }
     });
-    // The 404 alias is recompressed too (its own head), but it is not a file of its own.
     let reported = todo.iter().filter(|f| !f.is_404_page).count();
     println!("recompressed {reported} files at the strongest levels");
 }
-
-// ---------------------------------------------------------------- per-thread Date
 
 thread_local! {
     static DATE: RefCell<(u64, [u8; 29])> = const { RefCell::new((0, [0; 29])) };
@@ -1136,14 +1032,9 @@ fn push_date_end(out: &mut Vec<u8>) {
     out.extend_from_slice(b"\r\n\r\n");
 }
 
-// ---------------------------------------------------------------- request handling
-
 struct Reply {
     keep_alive: bool,
-    /// Cached file body (reference-counted, not a per-connection copy), written
-    /// with writev right after the head.
     big_body: Option<Bytes>,
-    /// On-disk file to stream after the head (`offset`, `len`).
     disk: Option<(PathBuf, u64, u64)>,
 }
 
@@ -1207,12 +1098,9 @@ fn read_req<'b>(r: &httparse::Request<'_, 'b>) -> Req<'b> {
             q.has_body = true;
         }
     }
-    // RFC 9112: an HTTP/1.1 request carries exactly one Host; never two in any version.
-    // Two Content-Length headers are refused outright, as actix does.
     if (q.http11 && hosts != 1) || hosts > 1 || lengths > 1 {
         q.bad = true;
     }
-    // HTTP/1.0 keeps the connection only when it asks for keep-alive.
     if !q.http11 && !keep_alive_token {
         q.close = true;
     }
@@ -1223,16 +1111,12 @@ fn accept_mask(ae: &[u8]) -> usize {
     if !COMPRESSION {
         return ACCEPT_IDENTITY;
     }
-    // What Cloudflare sends on every request; skip parsing it. Brotli wins.
     if ae == b"gzip, br" || ae == b"br, gzip" {
         return ACCEPT_BR;
     }
     accept_mask_of(std::str::from_utf8(ae).unwrap_or(""))
 }
 
-/// Which saved copy to send, per RFC 9110 §12.5.3. Codings are case-insensitive,
-/// `;q=0` refuses one, and `*` stands for every coding not named. Brotli wins over
-/// gzip, and gzip wins over the unchanged file.
 fn accept_mask_of(ae: &str) -> usize {
     let (mut br, mut gzip, mut any) = (None, None, None);
     for item in ae.split(',') {
@@ -1240,7 +1124,6 @@ fn accept_mask_of(ae: &str) -> usize {
         let coding = parts.next().unwrap_or("").trim();
         let refused = parts.any(|p| {
             let p = p.trim();
-            // get() rather than [..2]: a non-ASCII byte must not panic (panic = abort)
             p.get(..2).is_some_and(|k| k.eq_ignore_ascii_case("q="))
                 && p.get(2..)
                     .and_then(|v| v.trim().parse::<f32>().ok())
@@ -1257,7 +1140,6 @@ fn accept_mask_of(ae: &str) -> usize {
         };
         *slot = Some(!refused);
     }
-    // An explicit `q=0` is Some(false) and must not fall through to `*`.
     let br_ok = br.or(any).unwrap_or(false);
     let gzip_ok = gzip.or(any).unwrap_or(false);
     if br_ok {
@@ -1269,7 +1151,6 @@ fn accept_mask_of(ae: &str) -> usize {
     }
 }
 
-/// Writes a response that was not prebuilt: status, Content-Length, given headers, Date.
 fn dynamic(out: &mut Vec<u8>, code: StatusCode, headers: &[(&str, &str)], body: &[u8], head: bool) {
     status_line(out, code);
     push_header(out, "content-length", &body.len().to_string());
@@ -1283,16 +1164,12 @@ fn dynamic(out: &mut Vec<u8>, code: StatusCode, headers: &[(&str, &str)], body: 
     }
 }
 
-/// Error responses in actix's format: empty body and `connection: close`.
 fn bare_error(out: &mut Vec<u8>, code: StatusCode) {
     status_line(out, code);
     out.extend_from_slice(b"content-length: 0\r\nconnection: close\r\ndate: ");
     push_date_end(out);
 }
 
-/// HTTP/1.0 requests get an HTTP/1.0 status line, as actix sends; a response that ends
-/// the connection says `connection: close`, and an HTTP/1.0 keep-alive one says so.
-/// Only these rare responses are touched; keep-alive HTTP/1.1 replies are left as built.
 fn finalize(out: &mut Vec<u8>, start: usize, http11: bool, keep_alive: bool) {
     if !out[start..].starts_with(b"HTTP/1.1 ") {
         return;
@@ -1301,7 +1178,7 @@ fn finalize(out: &mut Vec<u8>, start: usize, http11: bool, keep_alive: bool) {
         out[start + 5..start + 8].copy_from_slice(b"1.0");
     }
     let header: &[u8] = if !keep_alive && !http11 {
-        return; // closing is HTTP/1.0's default; actix adds no header either
+        return;
     } else if !keep_alive {
         b"connection: close\r\n"
     } else if !http11 {
@@ -1362,7 +1239,6 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
         return done(false);
     }
     if q.method != "GET" && !head {
-        // A request body is never read, so the connection cannot be reused after one.
         if q.has_body {
             keep = false;
         }
@@ -1388,8 +1264,6 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
         }
         return done(keep);
     }
-    // RFC 9112 §3.2.2: accept absolute-form ("http://host/path") as well as origin-form.
-    // A #fragment is never part of the resource (browsers do not send one; actix drops it).
     let raw_target = q.target.split('#').next().unwrap_or("");
     let target = match raw_target.split_once("://") {
         Some((scheme, rest))
@@ -1421,8 +1295,6 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
 
     let key = p.strip_prefix('/').unwrap_or(&p);
     let Some(f) = files.get(key) else {
-        // Browsers ask for /favicon.ico. When the site only has favicon.png, send
-        // them there instead of a 404. The real icon, when present, was found above.
         if key.eq_ignore_ascii_case("favicon.ico") && files.contains_key("favicon.png") {
             let loc = "/favicon.png".to_owned() + &query_suffix(query);
             plain(
@@ -1608,10 +1480,6 @@ async fn stream_disk(s: &mut TcpStream, path: &Path, offset: u64, len: u64) -> b
     true
 }
 
-// ---------------------------------------------------------------- connection loop
-
-/// WRITE_TIMEOUT limits each write call (time without progress), not the whole
-/// response, so a slow but steady reader can still receive a large file.
 async fn write_two(s: &mut TcpStream, mut a: &[u8], mut b: &[u8]) -> io::Result<()> {
     while !a.is_empty() || !b.is_empty() {
         let write = async {
@@ -1643,7 +1511,6 @@ async fn flush(s: &mut TcpStream, out: &mut Vec<u8>, body: &[u8]) -> bool {
     ok
 }
 
-/// Drop spare capacity above `CONN_BUF_KEEP` (or just past a partial header).
 fn shrink_idle(buf: &mut Vec<u8>) {
     let keep = if buf.len() <= CONN_BUF_KEEP {
         CONN_BUF_KEEP
@@ -1655,7 +1522,6 @@ fn shrink_idle(buf: &mut Vec<u8>) {
     }
 }
 
-/// Leave room for one small read, and never past `MAX_HEAD`.
 fn prepare_read(buf: &mut Vec<u8>) {
     let room = MAX_HEAD.saturating_sub(buf.len());
     let chunk = room.min(CONN_BUF_KEEP);
@@ -1676,32 +1542,20 @@ async fn connection(
     mut stop: watch::Receiver<bool>,
     _counted: Counted,
 ) {
-    // On Linux, TCP_NODELAY, TCP_USER_TIMEOUT and TCP_NOTSENT_LOWAT are set once on the
-    // listening socket and every accepted socket inherits them, so accepting costs no
-    // extra system calls. Elsewhere, set what is portable here.
     #[cfg(not(target_os = "linux"))]
     let _ = s.set_nodelay(true);
     let mut charge = HeadCharge(0);
     let mut buf: Vec<u8> = Vec::with_capacity(CONN_BUF_KEEP);
     let mut out: Vec<u8> = Vec::with_capacity(CONN_BUF_KEEP);
-    // Until a first request is answered, a silent connection gets the request-head
-    // timeout (as actix's client_request_timeout), not the keep-alive idle one.
     let mut answered = false;
     let mut requests: usize = 0;
-    // When the first bytes of a request head that is still incomplete arrived. The whole
-    // head must arrive within REQUEST_HEAD_TIMEOUT, so a client that sends it a little
-    // at a time (slowloris) cannot hold the connection open forever.
     let mut head_started: Option<Instant> = None;
     loop {
-        // Answer every complete request already buffered (pipelining keeps order).
         let mut pos = 0;
         loop {
-            // Left uninitialised: httparse only reads the slots it has filled.
             let mut hs = [const { MaybeUninit::<httparse::Header>::uninit() }; MAX_HEADERS];
             let mut r = httparse::Request::new(&mut []);
             let (consumed, reply) = match r.parse_with_uninit_headers(&buf[pos..], &mut hs) {
-                // A head that arrived whole in one read can be longer than MAX_HEAD; refuse
-                // it like one still coming in, so the limit always holds.
                 Ok(httparse::Status::Complete(n)) if n > MAX_HEAD => {
                     bare_error(&mut out, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
                     let _ = flush(&mut s, &mut out, &[]).await;
@@ -1765,7 +1619,6 @@ async fn connection(
             let _ = flush(&mut s, &mut out, &[]).await;
             return;
         }
-        // Everything answered so far has been written; during shutdown, close here.
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             return;
         }
@@ -1783,8 +1636,6 @@ async fn connection(
                 _ => return,
             }
         };
-        // Idle between requests (and before the first one): hold no buffer, and
-        // wait out the keep-alive or header timeout — or shutdown — before allocating.
         if buf.is_empty() {
             buf = Vec::new();
             out = Vec::new();
@@ -1798,7 +1649,6 @@ async fn connection(
             }
         }
         prepare_read(&mut buf);
-        // Capacity past the two normal buffers is unfinished-header memory.
         let want = if buf.is_empty() {
             0
         } else {
@@ -1822,29 +1672,21 @@ async fn connection(
 fn listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     let s = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     if addr.is_ipv6() {
-        s.set_only_v6(false)?; // "::" also takes IPv4, like the original's default
+        s.set_only_v6(false)?;
     }
     s.set_reuse_address(true)?;
     enable_reuse_port(&s)?;
     s.set_tcp_nodelay(true)?;
-    // Data copied into the kernel send buffer is still un-acked if the client
-    // stops reading. Abort that socket after WRITE_TIMEOUT so the buffer is
-    // dropped instead of sitting in FIN_WAIT until the system retry limit.
-    // Accepted sockets inherit both options from this listener.
     #[cfg(target_os = "linux")]
     {
         s.set_tcp_user_timeout(Some(WRITE_TIMEOUT))?;
         s.set_tcp_notsent_lowat(NOTSENT_LOWAT)?;
     }
     s.bind(&addr.into())?;
-    // The kernel clamps this to net.core.somaxconn, so the queue is always as long
-    // as the system allows (65535 here) instead of a value fixed in the code.
     s.listen(i32::MAX)?;
-    // Blocking: a dedicated thread sits in accept() (see `acceptor`).
     Ok(s.into())
 }
 
-/// accept4() with SOCK_NONBLOCK | SOCK_CLOEXEC: one system call per connection.
 #[cfg(target_os = "linux")]
 fn accept_one(l: &std::net::TcpListener) -> io::Result<std::net::TcpStream> {
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -1869,7 +1711,6 @@ fn accept_one(l: &std::net::TcpListener) -> io::Result<std::net::TcpStream> {
     Ok(s)
 }
 
-/// Minimal overload reply. Written once, non-blocking, then the socket is dropped.
 const OVERLOAD_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
 Connection: close\r\n\
 Retry-After: 1\r\n\
@@ -1877,13 +1718,9 @@ Content-Length: 0\r\n\
 \r\n";
 
 fn reject_overloaded(s: std::net::TcpStream) {
-    // The accepted socket is already non-blocking. One short write fits in a new
-    // socket's send buffer, and a client that never reads cannot stall accept().
     let _ = std::io::Write::write_all(&mut &s, OVERLOAD_RESPONSE);
 }
 
-/// SO_REUSEPORT exists on Linux, macOS and the BSDs, which is what lets each core
-/// bind the same port. Windows (and the Unixes socket2 leaves out) use one listener.
 fn enable_reuse_port(s: &Socket) -> io::Result<()> {
     #[cfg(all(
         unix,
@@ -1944,19 +1781,9 @@ fn too_many_files(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENFILE) | Some(libc::EMFILE))
 }
 
-/// Pause after EMFILE/ENFILE before accept() again. Long enough that a full
-/// file table does not burn a core, short enough that a freed descriptor is
-/// picked up quickly.
 #[cfg(unix)]
 const ACCEPT_FD_BACKOFF: Duration = Duration::from_millis(10);
 
-/// One thread per listening socket that does nothing but accept. It never waits on
-/// the worker that serves the connections, so a busy worker cannot leave the kernel's
-/// accept queue full, and the OS scheduler always gives it CPU time of its own.
-/// With no cap, every accepted connection is served. With `MAX_CONNECTIONS` set,
-/// a connection past that cap is answered with a short 503 and closed. EMFILE and
-/// ENFILE wait briefly and accept again, so running out of descriptors does not
-/// stop the listener or spin a core.
 fn acceptor(
     l: std::net::TcpListener,
     worker: tokio::runtime::Handle,
@@ -1984,11 +1811,9 @@ fn acceptor(
             Err(_) if SHUTTING_DOWN.load(Ordering::Relaxed) => break,
             #[cfg(unix)]
             Err(e) if too_many_files(&e) => {
-                // EMFILE / ENFILE: out of file descriptors. Wait for one to close,
-                // then accept again. The listener stays up, and this thread does not spin.
                 thread::sleep(ACCEPT_FD_BACKOFF);
             }
-            Err(_) => {} // ECONNABORTED, EINTR, ...: just accept the next one
+            Err(_) => {}
         }
     }
 }
@@ -2032,8 +1857,6 @@ fn main() {
     );
     let max_in_memory = env_usize("MAX_IN_MEMORY", DEFAULT_MAX_IN_MEMORY);
     let usable = usable_memory();
-    // No connection cap unless MAX_CONNECTIONS is a positive number. Unset or 0
-    // is unlimited; the process is then bounded by open files and memory.
     let max_connections = env_max_connections();
     let max_connections_label = max_connections_label(max_connections);
     HEAD_BUDGET.store(env_usize("HEAD_MEMORY", usable / 16), Ordering::Relaxed);
@@ -2073,10 +1896,6 @@ fn main() {
     };
     let n = worker_count();
 
-    // Bind before reading the site. A port that is taken or not allowed to us
-    // fails here, instead of after the process has pulled every file into RAM.
-    // SO_REUSEPORT would let this process share a port another server already holds,
-    // splitting visitors between them. A plain bind fails if anything listens there.
     if let Err(e) = probe(addr) {
         die_listen(port, &e);
     }
@@ -2118,8 +1937,6 @@ fn main() {
     }
     println!("listening on {addr} with {n} per-core workers");
 
-    // One stop channel per worker, so a connection waiting for its next request only
-    // touches its own core's channel, never a lock shared with the other cores.
     let mut stop_txs = Vec::with_capacity(n);
     #[cfg(unix)]
     let listener_fds: Vec<i32> = {
@@ -2143,9 +1960,6 @@ fn main() {
                 .unwrap();
             let worker = rt.handle().clone();
             let conn_stop = stop.clone();
-            // A task spawned before this runtime is driving is queued, and that
-            // first wakeup is lost, so the connection sits unread until another
-            // one lands on this worker. Accept only after the runtime is polling.
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             acceptors.push(thread::spawn(move || {
                 let _ = ready_rx.recv();
@@ -2165,14 +1979,12 @@ fn main() {
         })
         .collect();
 
-    // SIGTERM (systemctl stop, kill) or SIGINT (Ctrl+C) on Unix. Ctrl+C elsewhere.
     wait_for_shutdown_signal();
     println!(
         "shutting down: finishing in-flight requests (up to {} s)",
         SHUTDOWN_TIMEOUT.as_secs()
     );
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
-    // Wake the acceptor threads out of accept(); each then closes its listener.
     #[cfg(unix)]
     for fd in &listener_fds {
         unsafe {
@@ -2192,7 +2004,6 @@ fn main() {
     }
 }
 
-/// Bind without SO_REUSEPORT to find out whether another process holds the port.
 fn probe(addr: SocketAddr) -> io::Result<()> {
     let s = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     if addr.is_ipv6() {
@@ -2252,8 +2063,6 @@ fn die_listen(port: u16, e: &io::Error) -> ! {
 }
 
 fn raise_nofile() {
-    // Raise the soft open-file limit to the hard limit. The rlimit helper is a
-    // no-op where RLIMIT_NOFILE does not exist, including Windows.
     #[cfg(unix)]
     {
         match rlimit::increase_nofile_limit(rlimit::INFINITY) {
@@ -2298,7 +2107,6 @@ fn wake_windows_listeners(handles: &[std::os::windows::raw::SOCKET]) {
     extern "system" {
         fn shutdown(s: std::os::windows::raw::SOCKET, how: i32) -> i32;
     }
-    // SD_RECEIVE: unblock accept(), same as SHUT_RD on Unix.
     for sock in handles {
         unsafe {
             shutdown(*sock, 0);

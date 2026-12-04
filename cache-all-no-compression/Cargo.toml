@@ -20,8 +20,6 @@ percent-encoding = "2.3.2"
 socket2 = { version = "0.6.5", features = ["all"] }
 tokio = { version = "1.54.1", features = ["rt", "net", "time", "io-util", "fs", "signal", "sync", "macros"] }
 
-# libc and rlimit are Unix (open-file limit, socket options, signals). Windows
-# does not build them; the calls are cfg-gated in main.rs.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 rlimit = "0.12.0"
