@@ -22,18 +22,18 @@ This server is meant to run on port 80 behind Cloudflare. Cloudflare connects to
 
 There are eight folders. Each one is a complete copy of the same server. The only difference is the settings block at the top of that folder's `main.rs` (how long browsers may keep files, and whether text is compressed).
 
-**Use `cache-all` for most sites.** Browsers are told to keep every file for a year, and text is compressed, so pages load quickly. The steps below build that folder.
+**Use `cache-all` for most sites.** Browsers are told to keep pages for five minutes and every other file for a year, and text is compressed, so pages load quickly. The steps below build that folder.
 
-Compression here means [Brotli](https://github.com/google/brotli). The server shrinks text such as HTML, CSS, JavaScript, SVG, and JSON before sending it. Most pictures, plus video, audio, and zip files, are sent unchanged. Folder names with `no-compression` send every file unchanged and use less CPU while starting.
+Compression here means [Brotli](https://github.com/google/brotli), and gzip when the browser does not accept Brotli. The server shrinks text such as HTML, CSS, JavaScript, SVG, and JSON before sending it. Brotli is sent when the request accepts it. Gzip is sent when the request accepts gzip and not Brotli. The file is sent unchanged otherwise, and the response includes `Vary: Accept-Encoding`. Most pictures, plus video, audio, and zip files, are sent unchanged. Folder names with `no-compression` send every file unchanged and use less CPU while starting.
 
 | Folder | In one sentence |
 |---|---|
-| `cache-all` | **Recommended.** Browsers keep every file for a year, and text is compressed. |
+| `cache-all` | **Recommended.** Browsers keep pages for five minutes and every other file for a year, and text is compressed. |
 | `cache-assets-only` | Pages are checked on every visit, while pictures, CSS, and JavaScript are kept for a year, with text compressed. |
 | `cache-1-minute` | Pages are kept for one minute, pictures, CSS, and JavaScript for a year, with text compressed. |
 | `no-cache` | Every file is sent fresh, with no browser cache and no compression, which is handy while you are testing. |
 | `no-cache+compression` | Every file is sent fresh, and text is compressed so downloads are smaller. |
-| `cache-all-no-compression` | Browsers keep every file for a year, and the server does no compressing of its own. |
+| `cache-all-no-compression` | Browsers keep pages for five minutes and every other file for a year, and the server does no compressing of its own. |
 | `cache-assets-only-no-compression` | Pages stay fresh, pictures, CSS, and JavaScript are kept for a year, and nothing is compressed by the server. |
 | `cache-1-minute-no-compression` | Pages are kept for one minute, pictures, CSS, and JavaScript for a year, with no compression. |
 
@@ -42,10 +42,12 @@ To use a folder other than `cache-all`, use that folder's name everywhere the st
 A few details that apply to every folder:
 
 - The six `cache-*` folders send an **ETag** (a fingerprint of the file). When the browser already has that exact file, the server answers `304 Not Modified` and skips sending the file again. The two `no-cache` folders skip ETags on purpose.
-- On the compression versions, the site answers as soon as the files are loaded. A stronger Brotli pass finishes in the background shortly after.
+- `cache-all` and `cache-all-no-compression` send HTML with `Cache-Control: public, max-age=300, stale-while-revalidate=60, stale-if-error=86400, no-transform`. A browser may reuse a page for five minutes, then for one more minute while it checks for a new copy, and for a day if the server cannot be reached. Pictures, CSS, JavaScript, and other files stay cached for a year.
+- On the compression versions, the site answers as soon as the files are loaded. A stronger Brotli and gzip pass finishes in the background shortly after.
 - `/about` and `/about/` both open `about/index.html` when that file exists.
+- A request for `/favicon.ico`, when that file is not in the site folder and `favicon.png` is, is answered with `301` to `/favicon.png`.
 - Video and audio can start in the middle of the file (byte ranges). Safari on iPhone, iPad, and Mac needs this to play media at all.
-- After you change a file on disk, restart the server so it reads the new copy. With `cache-all`, browsers keep pages for a year. When you change a page, picture, or stylesheet, give it a new name or add a version to the link, such as `style.css?v=2`. If Cloudflare is also caching that file, purge its cache too (see [Using Cloudflare](#using-cloudflare)).
+- After you change a file on disk, restart the server so it reads the new copy. With `cache-all`, browsers keep pages for five minutes and pictures, CSS, and JavaScript for a year. When you change a picture or stylesheet, give it a new name or add a version to the link, such as `style.css?v=2`. A changed page is picked up within five minutes. If Cloudflare is also caching that file, purge its cache too (see [Using Cloudflare](#using-cloudflare)).
 
 ## Quick start (5 minutes)
 
@@ -155,9 +157,9 @@ In the Cloudflare dashboard:
 3. Turn on **Always Use HTTPS** (SSL/TLS → Edge Certificates) so `http://` visitors are sent to `https://`.
 4. Turn on **Smart Tiered Cache** (Caching → Tiered Cache). Cloudflare's data centers then share files with each other instead of each one asking your server.
 
-Cloudflare caches images, CSS, JavaScript, fonts, video, and audio by default. It does not cache HTML or JSON (it decides by the file extension). With `cache-assets-only`, that matches the server: pages are checked with your server, and other files are answered from Cloudflare. To have Cloudflare cache HTML as well (`cache-all` or `cache-1-minute`), add a **Cache Rule** (Caching → Cache Rules): **Eligible for cache**, Edge TTL **Use cache-control header if present**, Browser TTL **Respect origin**. Those settings make Cloudflare use the times this server sends. For `.json` files, add a rule whose filter is **File extension is in** `json`, with **Eligible for cache** and Edge TTL **Use cache-control header if present**.
+Cloudflare caches images, CSS, JavaScript, fonts, video, and audio by default. It does not cache HTML or JSON (it decides by the file extension). With `cache-assets-only`, that matches the server: pages are checked with your server, and other files are answered from Cloudflare. To have Cloudflare cache HTML as well (`cache-all` keeps a page for five minutes, `cache-1-minute` for one minute), add a **Cache Rule** (Caching → Cache Rules): **Eligible for cache**, Edge TTL **Use cache-control header if present**, Browser TTL **Respect origin**. Those settings make Cloudflare use the times this server sends. For `.json` files, add a rule whose filter is **File extension is in** `json`, with **Eligible for cache** and Edge TTL **Use cache-control header if present**.
 
-The folders that compress text send `Cache-Control: no-transform` on every file. That tells Cloudflare to pass the file on exactly as the server sent it. Cloudflare then keeps the file's ETag (so `304` replies still work), does not compress it a second time, and does not insert its own scripts into your pages. Cloudflare's **JavaScript Detections** (Security → Bots) and the automatic **Web Analytics** script are therefore not added on those folders. The folders that do not compress text add `no-transform` only to files that are already compressed (images except SVG and ICO, video, audio, WOFF/WOFF2 fonts, PDFs, and zip files). HTML, CSS, JavaScript, SVG, ICO, and TTF/OTF fonts stay open so Cloudflare can compress them. On those folders, JavaScript Detections removes the ETag from pages. Turn JavaScript Detections off, and turn off **Bot Fight Mode** (it turns JavaScript Detections on), when you want those pages answered with `304`.
+The folders that compress text send `Cache-Control: no-transform` on every file. That tells Cloudflare to pass the file on exactly as the server sent it. Cloudflare then keeps the file's ETag (so `304` replies still work), does not compress it a second time, and does not insert its own scripts into your pages. Cloudflare's **JavaScript Detections** (Security → Bots) and the automatic **Web Analytics** script are therefore not added on those folders. The folders that do not compress text add `no-transform` only to files that are already compressed (images except SVG and ICO, video, audio, WOFF/WOFF2 fonts, PDFs, and zip files). CSS, JavaScript, SVG, ICO, and TTF/OTF fonts stay open so Cloudflare can compress them. HTML in `cache-all-no-compression` is the exception: its five-minute header includes `no-transform`. On the other folders that do not compress text, JavaScript Detections removes the ETag from pages. Turn JavaScript Detections off, and turn off **Bot Fight Mode** (it turns JavaScript Detections on), when you want those pages answered with `304`.
 
 ### The firewall file
 
@@ -287,12 +289,12 @@ Usable memory means the smaller of the machine's RAM and any container memory li
 |---|---|---|---|
 | `ROOT` | `/root/www` | The folder your site files are in. Set this to the folder that contains `index.html`. The default is root's home, which fits after you log in as root. | `ROOT="$HOME/www"` |
 | `KEEP_ALIVE` | `120` | How many seconds an idle connection stays open. The smallest value used is 1. The default is 120 seconds so idle sockets are not held for Cloudflare's 900 second origin keep-alive. | `KEEP_ALIVE=60` |
-| `CACHE_MEMORY` | A quarter of usable memory | How much RAM file bodies and their compressed copies may use together. A plain byte count, or a 1024-based size: `512M`, `2G`, `512MB`, `1GiB`. Files that do not fit are read from disk when someone asks for them, and those copies are not Brotli-compressed. A site larger than RAM still starts. | `CACHE_MEMORY=512M` |
+| `CACHE_MEMORY` | A quarter of usable memory | How much RAM file bodies and their compressed copies may use together. A plain byte count, or a 1024-based size: `512M`, `2G`, `512MB`, `1GiB`. Files that do not fit are read from disk when someone asks for them, and those copies are not compressed. A site larger than RAM still starts. | `CACHE_MEMORY=512M` |
 | `MAX_IN_MEMORY` | `2097152` (2 MB) | One file larger than this is always read from disk, even when `CACHE_MEMORY` has room. A plain number of bytes. `2M` is not accepted here. | `MAX_IN_MEMORY=10485760` |
 | `MAX_CONNECTIONS` | none | How many connections are served at once. Unset or `0` means no cap: the only limits are the operating system's open files and memory. On Linux, macOS, and FreeBSD the server raises the open-file soft limit to the hard limit at startup. If `accept` runs out of descriptors, it waits briefly and keeps accepting. A number above zero is a cap. Past it, the connection is still accepted, answered with `503 Service Unavailable`, `Retry-After: 1`, and an empty body, then closed. | `MAX_CONNECTIONS=10000` |
 | `HEAD_MEMORY` | A sixteenth of usable memory | Extra RAM allowed for request headers that have not finished arriving, added up across every connection. Past this, that connection gets `431` (headers too large) and is closed. One header still cannot be longer than 128 KB. A plain number of bytes. | `HEAD_MEMORY=67108864` |
 
-Cache times (one year, one minute, or none) are chosen by the folder you built. They are not environment variables. To change them, build a different folder, or edit the settings block at the top of `main.rs` and build again.
+Cache times (five minutes for pages in `cache-all`, one year for other files, one minute, or none) are chosen by the folder you built. They are not environment variables. To change them, build a different folder, or edit the settings block at the top of `main.rs` and build again.
 
 A few limits are fixed in the program. Before the first request, 10 seconds of silence closes the connection. After a reply, an idle connection stays open for `KEEP_ALIVE` seconds. A header that has started arriving has 10 seconds to finish. A connection that stops reading is dropped after 30 seconds with no send progress. A keep-alive connection is also closed after 100,000 responses.
 
@@ -427,7 +429,7 @@ cargo clean
 
 ### The page looks old after I edit it
 
-Restart the server after any file change. `cache-all` tells browsers to keep pages, pictures, CSS, and JavaScript for a year. Give a changed file a new name, or change the link to `style.css?v=2`, so browsers fetch it again. If you added a Cloudflare cache rule for HTML, also purge Cloudflare (Caching → Configuration → Purge Everything).
+Restart the server after any file change. `cache-all` tells browsers to keep pages for five minutes and pictures, CSS, and JavaScript for a year. Give a changed picture or stylesheet a new name, or change the link to `style.css?v=2`, so browsers fetch it again. A changed page is picked up within five minutes. If you added a Cloudflare cache rule for HTML, also purge Cloudflare (Caching → Configuration → Purge Everything).
 
 `cache-assets-only` is the folder to use when pages change often and you want every visit to check for a new page.
 

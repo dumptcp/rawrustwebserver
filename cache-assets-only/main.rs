@@ -20,9 +20,9 @@
 // This block is the only difference between the eight versions of this server; it
 // matches what the actix version in the same folder of dumptcp/rustwebserver sends.
 
-/// Keep a Brotli copy (strongest level) of every text file and send it to requests that
-/// accept Brotli. Cloudflare always asks for Brotli and decompresses it for visitors
-/// that cannot read it.
+/// Keep a gzip copy and a Brotli copy of every text file. Brotli is sent when the
+/// request accepts it, gzip when the request accepts gzip but not Brotli, and the
+/// original otherwise. Responses that can vary this way send `Vary: Accept-Encoding`.
 const COMPRESSION: bool = true;
 /// Send an ETag with every file and answer 304 Not Modified while it still matches.
 const ETAGS: bool = true;
@@ -343,7 +343,13 @@ const BROTLI_FAST: u32 = 6;
 const BROTLI_BEST: u32 = 11;
 const BROTLI_MIN_WINDOW: u32 = 16;
 const BROTLI_MAX_WINDOW: u32 = 22;
-const ACCEPT_BR: usize = 1;
+const GZIP_FAST: u32 = 6;
+const GZIP_BEST: u32 = 9;
+/// Pick-table slots: identity, gzip, Brotli. A request that accepts both compressed
+/// forms gets Brotli.
+const ACCEPT_IDENTITY: usize = 0;
+const ACCEPT_GZIP: usize = 1;
+const ACCEPT_BR: usize = 2;
 const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; \
     base-uri 'self'; \
     form-action 'self'; \
@@ -517,6 +523,39 @@ fn brotli_of(b: &[u8], quality: u32, window: u32) -> Option<Vec<u8>> {
         brotli::CompressorWriter::new(Vec::with_capacity(b.len() / 2), 4096, quality, window);
     w.write_all(b).ok()?;
     Some(w.into_inner())
+}
+
+fn gzip_of(b: &[u8], level: u32) -> Option<Vec<u8>> {
+    let mut w = flate2::write::GzEncoder::new(
+        Vec::with_capacity(b.len() / 2),
+        flate2::Compression::new(level),
+    );
+    w.write_all(b).ok()?;
+    w.finish().ok()
+}
+
+/// Gzip and Brotli copies that are smaller than `body` and still fit in the cache
+/// budget. Brotli is reserved first. Gzip is kept only with the room that is left.
+/// Byte ranges stay available when neither copy is kept.
+fn compressed_copies(
+    body: &[u8],
+    ctype: &str,
+    used: usize,
+    cache_memory: usize,
+) -> (Option<Bytes>, Option<Bytes>) {
+    if !COMPRESSION || !compressible(ctype) {
+        return (None, None);
+    }
+    let br = smaller(brotli_of(body, BROTLI_FAST, BROTLI_MAX_WINDOW), body.len())
+        .filter(|c| used.saturating_add(body.len()).saturating_add(c.len()) <= cache_memory);
+    let br_len = br.as_ref().map_or(0, Bytes::len);
+    let gz = smaller(gzip_of(body, GZIP_FAST), body.len()).filter(|c| {
+        used.saturating_add(body.len())
+            .saturating_add(br_len)
+            .saturating_add(c.len())
+            <= cache_memory
+    });
+    (gz, br)
 }
 
 fn brotli_window(size: usize) -> u32 {
@@ -710,9 +749,8 @@ struct Variant {
     /// Everything up to and including "date: " for a 200 (or 404 for 404.html).
     head: Bytes,
 }
-/// [original, Brotli]: Cloudflare always asks for `br, gzip` and decompresses Brotli
-/// itself for clients without it, so no gzip copy is kept.
-type PickTable = [Variant; 2];
+/// [identity, gzip, Brotli]. Brotli wins when the request accepts it.
+type PickTable = [Variant; 3];
 
 struct File {
     ctype: String,
@@ -838,13 +876,17 @@ fn build_variant(f: &File, body: Bytes, enc: Option<&'static str>) -> Variant {
     }
 }
 
-fn pick_table(f: &File, br: Option<Bytes>) -> PickTable {
+fn pick_table(f: &File, gz: Option<Bytes>, br: Option<Bytes>) -> PickTable {
     let original = build_variant(f, f.body.clone(), None);
+    let gzip = match gz {
+        Some(c) if c.len() < f.body.len() => build_variant(f, c, Some("gzip")),
+        _ => original.clone(),
+    };
     let brotli = match br {
         Some(c) if c.len() < f.body.len() => build_variant(f, c, Some("br")),
         _ => original.clone(),
     };
-    [original, brotli]
+    [original, gzip, brotli]
 }
 
 fn placeholder() -> PickTable {
@@ -893,44 +935,43 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
         let over_budget = meta_len.is_some_and(|n| n > remaining as u64);
         // Unknown length is streamed from disk too: reading it whole is how a
         // site larger than RAM used to get the process killed.
-        let (body, disk_path, size, etag_hash, br) = if too_big || over_budget || meta_len.is_none()
-        {
-            let Ok((hash, size)) = hash_file(&path) else {
-                continue;
-            };
-            (Bytes::new(), Some(path.clone()), size, hash, None)
-        } else {
-            let Ok(buf) = std::fs::read(&path) else {
-                continue;
-            };
-            if used.saturating_add(buf.len()) > cache_memory {
-                let hash = fnv1a(&buf);
-                let size = buf.len();
-                (Bytes::new(), Some(path.clone()), size, hash, None)
+        let (body, disk_path, size, etag_hash, gz, br) =
+            if too_big || over_budget || meta_len.is_none() {
+                let Ok((hash, size)) = hash_file(&path) else {
+                    continue;
+                };
+                (Bytes::new(), Some(path.clone()), size, hash, None, None)
             } else {
-                let hash = fnv1a(&buf);
-                let size = buf.len();
-                let body = Bytes::from(buf);
-                // Keep a Brotli copy only when it is smaller and still inside the budget.
-                // Otherwise the file stays in RAM uncompressed and ranges still work.
-                let br = (COMPRESSION && compressible(&ctype))
-                    .then(|| smaller(brotli_of(&body, BROTLI_FAST, BROTLI_MAX_WINDOW), body.len()))
-                    .flatten()
-                    .filter(|c| used.saturating_add(size).saturating_add(c.len()) <= cache_memory);
-                (body, None, size, hash, br)
-            }
-        };
+                let Ok(buf) = std::fs::read(&path) else {
+                    continue;
+                };
+                if used.saturating_add(buf.len()) > cache_memory {
+                    let hash = fnv1a(&buf);
+                    let size = buf.len();
+                    (Bytes::new(), Some(path.clone()), size, hash, None, None)
+                } else {
+                    let hash = fnv1a(&buf);
+                    let size = buf.len();
+                    let body = Bytes::from(buf);
+                    let (gz, br) = compressed_copies(&body, &ctype, used, cache_memory);
+                    (body, None, size, hash, gz, br)
+                }
+            };
         if disk_path.is_some() {
             stats.disk_files += 1;
             stats.disk_bytes = stats.disk_bytes.saturating_add(size);
         } else {
+            let gz_len = gz.as_ref().map_or(0, Bytes::len);
             let br_len = br.as_ref().map_or(0, Bytes::len);
-            used = used.saturating_add(size).saturating_add(br_len);
+            used = used
+                .saturating_add(size)
+                .saturating_add(gz_len)
+                .saturating_add(br_len);
             stats.cached_files += 1;
             stats.cached_bytes = used;
         }
         let etag = format!("\"{:016x}\"", etag_hash);
-        let ranges = br.is_none();
+        let ranges = gz.is_none() && br.is_none();
         let mut nm = Vec::with_capacity(256);
         status_line(&mut nm, StatusCode::NOT_MODIFIED);
         push_header(&mut nm, "etag", &etag);
@@ -952,7 +993,7 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
             is_404_page: false,
         };
         // The 404 page is served under every missing path; its own URL still gets a 200.
-        f.pick = ArcSwap::from_pointee(pick_table(&f, br));
+        f.pick = ArcSwap::from_pointee(pick_table(&f, gz, br));
         files.insert(rel, Arc::new(f));
     }
     // The alias is not a separate file: it shares 404.html's body (and its bytes).
@@ -970,8 +1011,9 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
             is_404_page: true,
         };
         let cur = f.pick.load();
+        let gz = cur[ACCEPT_GZIP].enc.map(|_| cur[ACCEPT_GZIP].body.clone());
         let br = cur[ACCEPT_BR].enc.map(|_| cur[ACCEPT_BR].body.clone());
-        page.pick = ArcSwap::from_pointee(pick_table(&page, br));
+        page.pick = ArcSwap::from_pointee(pick_table(&page, gz, br));
         files.insert(NOT_FOUND_KEY.to_owned(), Arc::new(page));
     }
     let folders: Vec<(String, Arc<File>)> = files
@@ -1044,11 +1086,23 @@ fn recompress(files: &Files) {
                         smaller(new, current.body.len())
                             .or_else(|| current.enc.map(|_| current.body.clone()))
                     };
-                    let br = keep(
-                        brotli_of(&f.body, BROTLI_BEST, brotli_window(f.body.len())),
-                        &old[ACCEPT_BR],
-                    );
-                    f.pick.store(Arc::new(pick_table(f, br)));
+                    let gz = if old[ACCEPT_GZIP].enc.is_some() {
+                        keep(gzip_of(&f.body, GZIP_BEST), &old[ACCEPT_GZIP])
+                    } else {
+                        None
+                    };
+                    let br = if old[ACCEPT_BR].enc.is_some() {
+                        keep(
+                            brotli_of(&f.body, BROTLI_BEST, brotli_window(f.body.len())),
+                            &old[ACCEPT_BR],
+                        )
+                    } else {
+                        None
+                    };
+                    f.pick.store(Arc::new(pick_table(f, gz, br)));
+                    replaced += old[ACCEPT_GZIP]
+                        .enc
+                        .map_or(0, |_| old[ACCEPT_GZIP].body.len());
                     replaced += old[ACCEPT_BR].enc.map_or(0, |_| old[ACCEPT_BR].body.len());
                     drop(old);
                     if replaced >= RETURN_MEMORY_EVERY {
@@ -1170,19 +1224,20 @@ fn read_req<'b>(r: &httparse::Request<'_, 'b>) -> Req<'b> {
 
 fn accept_mask(ae: &[u8]) -> usize {
     if !COMPRESSION {
-        return 0;
+        return ACCEPT_IDENTITY;
     }
-    // What Cloudflare sends on every request; skip parsing it.
+    // What Cloudflare sends on every request; skip parsing it. Brotli wins.
     if ae == b"gzip, br" || ae == b"br, gzip" {
         return ACCEPT_BR;
     }
     accept_mask_of(std::str::from_utf8(ae).unwrap_or(""))
 }
 
-/// Whether the request accepts Brotli, per RFC 9110 §12.5.3: codings are
-/// case-insensitive, `;q=0` refuses one, and `*` stands for every coding not named.
+/// Which saved copy to send, per RFC 9110 §12.5.3. Codings are case-insensitive,
+/// `;q=0` refuses one, and `*` stands for every coding not named. Brotli wins over
+/// gzip, and gzip wins over the unchanged file.
 fn accept_mask_of(ae: &str) -> usize {
-    let (mut br, mut any) = (None, None);
+    let (mut br, mut gzip, mut any) = (None, None, None);
     for item in ae.split(',') {
         let mut parts = item.split(';');
         let coding = parts.next().unwrap_or("").trim();
@@ -1196,6 +1251,8 @@ fn accept_mask_of(ae: &str) -> usize {
         });
         let slot = if coding.eq_ignore_ascii_case("br") {
             &mut br
+        } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            &mut gzip
         } else if coding == "*" {
             &mut any
         } else {
@@ -1203,10 +1260,15 @@ fn accept_mask_of(ae: &str) -> usize {
         };
         *slot = Some(!refused);
     }
-    if br.or(any).unwrap_or(false) {
+    // An explicit `q=0` is Some(false) and must not fall through to `*`.
+    let br_ok = br.or(any).unwrap_or(false);
+    let gzip_ok = gzip.or(any).unwrap_or(false);
+    if br_ok {
         ACCEPT_BR
+    } else if gzip_ok {
+        ACCEPT_GZIP
     } else {
-        0
+        ACCEPT_IDENTITY
     }
 }
 
@@ -1362,6 +1424,19 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
 
     let key = p.strip_prefix('/').unwrap_or(&p);
     let Some(f) = files.get(key) else {
+        // Browsers ask for /favicon.ico. When the site only has favicon.png, send
+        // them there instead of a 404. The real icon, when present, was found above.
+        if key.eq_ignore_ascii_case("favicon.ico") && files.contains_key("favicon.png") {
+            let loc = "/favicon.png".to_owned() + &query_suffix(query);
+            plain(
+                out,
+                StatusCode::MOVED_PERMANENTLY,
+                REDIRECT_CACHE_CONTROL,
+                &[("location", loc.as_str())],
+                head,
+            );
+            return done(keep);
+        }
         if !p.ends_with('/') && files.contains_key(&format!("{key}/")) {
             let loc = redirect_target(&format!("{p}/")) + &query_suffix(query);
             plain(
@@ -1954,7 +2029,10 @@ fn main() {
         eprintln!("bad PORT: {e}");
         std::process::exit(1);
     });
-    KEEP_ALIVE_SECS.store(env_usize("KEEP_ALIVE", 120).max(1) as u64, Ordering::Relaxed);
+    KEEP_ALIVE_SECS.store(
+        env_usize("KEEP_ALIVE", 120).max(1) as u64,
+        Ordering::Relaxed,
+    );
     let max_in_memory = env_usize("MAX_IN_MEMORY", DEFAULT_MAX_IN_MEMORY);
     let usable = usable_memory();
     // No connection cap unless MAX_CONNECTIONS is a positive number. Unset or 0
@@ -2227,6 +2305,221 @@ fn wake_windows_listeners(handles: &[std::os::windows::raw::SOCKET]) {
     for sock in handles {
         unsafe {
             shutdown(*sock, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn req<'a>(method: &'a str, target: &'a str, ae: &'a [u8]) -> Req<'a> {
+        Req {
+            method,
+            target,
+            http11: true,
+            accept_encoding: ae,
+            if_none_match: None,
+            range: None,
+            if_range: None,
+            close: false,
+            has_body: false,
+            bad: false,
+        }
+    }
+
+    fn header<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+        let prefix = format!("{name}: ");
+        raw.lines().find_map(|line| line.strip_prefix(&prefix))
+    }
+
+    fn decode_gzip(body: &[u8]) -> Vec<u8> {
+        let mut dec = flate2::read::GzDecoder::new(body);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn decode_br(body: &[u8]) -> Vec<u8> {
+        let mut dec = brotli::Decompressor::new(body, 4096);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    struct Tmp(std::path::PathBuf);
+    impl Tmp {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("rawstatic-{label}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Tmp(path)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn accept_encoding_prefers_brotli_then_gzip() {
+        assert_eq!(accept_mask_of(""), ACCEPT_IDENTITY);
+        assert_eq!(accept_mask_of("identity"), ACCEPT_IDENTITY);
+        assert_eq!(accept_mask_of("gzip"), ACCEPT_GZIP);
+        assert_eq!(accept_mask_of("GZIP"), ACCEPT_GZIP);
+        assert_eq!(accept_mask_of("x-gzip"), ACCEPT_GZIP);
+        assert_eq!(accept_mask_of("br"), ACCEPT_BR);
+        assert_eq!(accept_mask_of("gzip, br"), ACCEPT_BR);
+        assert_eq!(accept_mask_of("br, gzip"), ACCEPT_BR);
+        assert_eq!(accept_mask_of("gzip;q=1.0, br;q=0.1"), ACCEPT_BR);
+        assert_eq!(accept_mask_of("br;q=0, gzip"), ACCEPT_GZIP);
+        assert_eq!(accept_mask_of("gzip;q=0, br;q=0"), ACCEPT_IDENTITY);
+        assert_eq!(accept_mask_of("*"), ACCEPT_BR);
+        assert_eq!(accept_mask_of("br;q=0, *"), ACCEPT_GZIP);
+        assert_eq!(accept_mask_of("gzip;q=0, *"), ACCEPT_BR);
+        assert_eq!(accept_mask_of("br;q=0, gzip;q=0, *"), ACCEPT_IDENTITY);
+        assert_eq!(accept_mask_of("deflate"), ACCEPT_IDENTITY);
+        if COMPRESSION {
+            assert_eq!(accept_mask(b"gzip, br"), ACCEPT_BR);
+            assert_eq!(accept_mask(b"br, gzip"), ACCEPT_BR);
+            assert_eq!(accept_mask(b"gzip"), ACCEPT_GZIP);
+        } else {
+            assert_eq!(accept_mask(b"gzip, br"), ACCEPT_IDENTITY);
+            assert_eq!(accept_mask(b"gzip"), ACCEPT_IDENTITY);
+        }
+    }
+
+    #[test]
+    fn headers_favicon_and_compression() {
+        let tmp = Tmp::new("site");
+        let index = b"<html>hi</html>";
+        let js = b"console.log(1)\n";
+        let big = "<!-- page -->\n".repeat(400);
+        std::fs::write(tmp.0.join("index.html"), index).unwrap();
+        std::fs::write(tmp.0.join("app.js"), js).unwrap();
+        std::fs::write(tmp.0.join("big.html"), big.as_bytes()).unwrap();
+
+        let (files, _) = load(&tmp.0, DEFAULT_MAX_IN_MEMORY, 64 * 1024 * 1024);
+        let mut out = Vec::new();
+        let reply = handle(&files, &req("GET", "/favicon.ico", b""), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 404 "), "{text}");
+        assert!(header(&text, "location").is_none(), "{text}");
+        assert_eq!(header(&text, "cache-control"), Some(ERROR_CACHE_CONTROL));
+        assert!(reply.big_body.is_none());
+
+        std::fs::write(tmp.0.join("favicon.png"), b"png-bytes").unwrap();
+        let (files, _) = load(&tmp.0, DEFAULT_MAX_IN_MEMORY, 64 * 1024 * 1024);
+        for target in ["/favicon.ico", "/Favicon.ICO", "/favicon%2Eico"] {
+            let mut out = Vec::new();
+            handle(&files, &req("GET", target, b""), &mut out);
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.starts_with("HTTP/1.1 301 "), "{target}\n{text}");
+            assert_eq!(header(&text, "location"), Some("/favicon.png"), "{text}");
+            assert_eq!(
+                header(&text, "cache-control"),
+                Some(REDIRECT_CACHE_CONTROL),
+                "{text}"
+            );
+        }
+        let mut out = Vec::new();
+        handle(&files, &req("GET", "/favicon.ico?v=1", b""), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            header(&text, "location"),
+            Some("/favicon.png?v=1"),
+            "{text}"
+        );
+        let mut out = Vec::new();
+        handle(&files, &req("HEAD", "/favicon.ico", b""), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 301 "), "{text}");
+        assert_eq!(header(&text, "location"), Some("/favicon.png"), "{text}");
+
+        std::fs::write(tmp.0.join("favicon.ico"), b"ico-bytes").unwrap();
+        let (files, _) = load(&tmp.0, DEFAULT_MAX_IN_MEMORY, 64 * 1024 * 1024);
+        let mut out = Vec::new();
+        let reply = handle(&files, &req("GET", "/favicon.ico", b"identity"), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+        assert!(header(&text, "location").is_none(), "{text}");
+        assert_eq!(reply.big_body.as_deref(), Some(&b"ico-bytes"[..]));
+
+        let mut out = Vec::new();
+        let reply = handle(&files, &req("GET", "/", b"identity"), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+        assert_eq!(
+            header(&text, "cache-control"),
+            Some(HTML_CACHE_CONTROL),
+            "{text}"
+        );
+        assert!(header(&text, "content-encoding").is_none(), "{text}");
+        assert_eq!(reply.big_body.as_deref(), Some(&index[..]));
+        if COMPRESSION {
+            assert_eq!(header(&text, "vary"), Some("Accept-Encoding"), "{text}");
+        } else {
+            assert!(header(&text, "vary").is_none(), "{text}");
+        }
+        if HTML_CACHE_CONTROL.contains("max-age=300") {
+            assert!(!HTML_CACHE_CONTROL.contains("immutable"));
+            assert!(ASSET_CACHE_CONTROL.contains("max-age=31536000"));
+            assert!(ASSET_CACHE_CONTROL.contains("immutable"));
+        }
+
+        let mut out = Vec::new();
+        handle(&files, &req("GET", "/app.js", b"identity"), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            header(&text, "cache-control"),
+            Some(ASSET_CACHE_CONTROL),
+            "{text}"
+        );
+
+        let mut out = Vec::new();
+        let reply = handle(&files, &req("GET", "/big.html", b"gzip"), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        let body = reply.big_body.expect("body");
+        if COMPRESSION {
+            assert_eq!(header(&text, "content-encoding"), Some("gzip"), "{text}");
+            assert_eq!(header(&text, "vary"), Some("Accept-Encoding"), "{text}");
+            assert!(body.len() < big.len(), "gzip did not shrink");
+            assert_eq!(decode_gzip(&body), big.as_bytes());
+            assert_eq!(
+                header(&text, "cache-control"),
+                Some(HTML_CACHE_CONTROL),
+                "{text}"
+            );
+
+            let mut out = Vec::new();
+            let reply = handle(&files, &req("GET", "/big.html", b"br, gzip"), &mut out);
+            let text = String::from_utf8(out).unwrap();
+            let body = reply.big_body.expect("body");
+            assert_eq!(header(&text, "content-encoding"), Some("br"), "{text}");
+            assert!(body.len() < big.len(), "brotli did not shrink");
+            assert_eq!(decode_br(&body), big.as_bytes());
+
+            let mut out = Vec::new();
+            let reply = handle(&files, &req("GET", "/big.html", b"br;q=0, gzip"), &mut out);
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(header(&text, "content-encoding"), Some("gzip"), "{text}");
+            assert_eq!(decode_gzip(&reply.big_body.expect("body")), big.as_bytes());
+
+            let mut out = Vec::new();
+            let reply = handle(&files, &req("GET", "/big.html", b"identity"), &mut out);
+            let text = String::from_utf8(out).unwrap();
+            assert!(header(&text, "content-encoding").is_none(), "{text}");
+            assert_eq!(reply.big_body.as_deref(), Some(big.as_bytes()));
+        } else {
+            assert!(header(&text, "content-encoding").is_none(), "{text}");
+            assert!(header(&text, "vary").is_none(), "{text}");
+            assert_eq!(&body[..], big.as_bytes());
         }
     }
 }
