@@ -304,9 +304,7 @@ impl Counted {
             if max.is_some_and(|max| n >= max) {
                 return None;
             }
-            let Some(next) = n.checked_add(1) else {
-                return None;
-            };
+            let next = n.checked_add(1)?;
             if OPEN_CONNECTIONS
                 .compare_exchange(n, next, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
@@ -780,11 +778,10 @@ impl FxHasher {
 impl Hasher for FxHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            self.add(u64::from_le_bytes(c.try_into().unwrap()));
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
+            self.add(u64::from_le_bytes(*c));
         }
-        let rest = chunks.remainder();
         if !rest.is_empty() {
             let mut last = [0u8; 8];
             last[..rest.len()].copy_from_slice(rest);

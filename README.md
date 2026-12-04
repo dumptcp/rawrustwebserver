@@ -57,7 +57,7 @@ Port 80 is reserved for the administrator account (**root**). If you are not roo
 
 ### 1. Install the tools
 
-This installs a C compiler (Rust needs it to finish the build), `git`, `screen`, and Rust itself. Rust 1.85 or newer is required. `cargo --version` prints the Rust build tool's version when the install worked.
+This installs a C compiler (Rust needs it to finish the build), `git`, `screen`, and Rust itself. Rust 1.88 or newer is required. `cargo --version` prints the Rust build tool's version when the install worked.
 
 ```bash
 sudo apt update
