@@ -449,7 +449,7 @@ Pages can load fonts, images, styles, scripts, videos, API calls, and embeds suc
 
 The rule is the `Content-Security-Policy` header. To make it stricter, open `main.rs`, find `CONTENT_SECURITY_POLICY_VALUE`, and replace `https:` with the sites you use. Build again with `cargo build --release --locked` and restart.
 
-Every response also sends `Strict-Transport-Security` for one year on your domain only. Subdomains are not included.
+Every response also sends `Strict-Transport-Security` for one year on your domain only. Subdomains are not included. `Permissions-Policy` is `interest-cohort=(), browsing-topics=()`, so camera, microphone, location, payment, autoplay, fullscreen, and picture-in-picture stay available. `Cross-Origin-Opener-Policy` is `same-origin-allow-popups`, so a sign-in or payment window can still return to the page.
 
 ## Benchmarks
 

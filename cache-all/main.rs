@@ -265,7 +265,7 @@ const SECURITY: &[(&str, &str)] = &[
     ("strict-transport-security", "max-age=31536000"),
     ("content-security-policy", CONTENT_SECURITY_POLICY_VALUE),
     ("permissions-policy", PERMISSIONS_POLICY_VALUE),
-    ("cross-origin-opener-policy", "same-origin"),
+    ("cross-origin-opener-policy", "same-origin-allow-popups"),
     ("cross-origin-resource-policy", "cross-origin"),
 ];
 
@@ -291,11 +291,7 @@ const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; \
     font-src 'self' https: data:; \
     connect-src 'self' https:; \
     object-src 'none'";
-const PERMISSIONS_POLICY_VALUE: &str = "accelerometer=(), autoplay=(), camera=(), \
-    display-capture=(), encrypted-media=(), fullscreen=(self), \
-    geolocation=(), gyroscope=(), magnetometer=(), microphone=(), \
-    midi=(), payment=(), picture-in-picture=(self), publickey-credentials-get=(), \
-    screen-wake-lock=(), sync-xhr=(), usb=(), xr-spatial-tracking=()";
+const PERMISSIONS_POLICY_VALUE: &str = "interest-cohort=(), browsing-topics=()";
 const REDIRECT_KEEP: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'/')
     .remove(b'-')
