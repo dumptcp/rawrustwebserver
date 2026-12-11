@@ -260,15 +260,12 @@ impl Drop for Counted {
 const SECURITY: &[(&str, &str)] = &[
     ("x-content-type-options", "nosniff"),
     ("referrer-policy", "strict-origin-when-cross-origin"),
-    ("x-frame-options", "DENY"),
-    (
-        "strict-transport-security",
-        "max-age=31536000; includeSubDomains; preload",
-    ),
+    ("x-frame-options", "SAMEORIGIN"),
+    ("strict-transport-security", "max-age=31536000"),
     ("content-security-policy", CONTENT_SECURITY_POLICY_VALUE),
     ("permissions-policy", PERMISSIONS_POLICY_VALUE),
     ("cross-origin-opener-policy", "same-origin"),
-    ("cross-origin-resource-policy", "same-origin"),
+    ("cross-origin-resource-policy", "cross-origin"),
 ];
 
 const BROTLI_FAST: u32 = 6;
@@ -282,19 +279,17 @@ const ACCEPT_GZIP: usize = 1;
 const ACCEPT_BR: usize = 2;
 const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; \
     base-uri 'self'; \
-    form-action 'self'; \
-    frame-ancestors 'none'; \
-    img-src 'self' data: blob:; \
-    media-src 'self' data: blob:; \
-    style-src 'self' 'unsafe-inline'; \
-    script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; \
+    form-action 'self' https:; \
+    frame-ancestors 'self'; \
+    frame-src https:; \
+    img-src 'self' https: data: blob:; \
+    media-src 'self' https: data: blob:; \
+    style-src 'self' 'unsafe-inline' https:; \
+    script-src 'self' 'unsafe-inline' https: 'wasm-unsafe-eval'; \
     worker-src 'self' blob:; \
-    font-src 'self'; \
-    connect-src 'self'; \
-    object-src 'none'; \
-    upgrade-insecure-requests; \
-    require-trusted-types-for 'script'; \
-    trusted-types 'none'";
+    font-src 'self' https: data:; \
+    connect-src 'self' https:; \
+    object-src 'none'";
 const PERMISSIONS_POLICY_VALUE: &str = "accelerometer=(), autoplay=(), camera=(), \
     display-capture=(), encrypted-media=(), fullscreen=(self), \
     geolocation=(), gyroscope=(), magnetometer=(), microphone=(), \
@@ -1783,6 +1778,7 @@ fn too_many_files(e: &io::Error) -> bool {
 
 #[cfg(unix)]
 const ACCEPT_FD_BACKOFF: Duration = Duration::from_millis(10);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
 
 fn acceptor(
     l: std::net::TcpListener,
@@ -1813,7 +1809,12 @@ fn acceptor(
             Err(e) if too_many_files(&e) => {
                 thread::sleep(ACCEPT_FD_BACKOFF);
             }
-            Err(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => thread::sleep(ACCEPT_ERROR_BACKOFF),
         }
     }
 }
