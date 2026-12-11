@@ -29,7 +29,7 @@ use http::StatusCode;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::watch,
     time::timeout,
@@ -1447,7 +1447,35 @@ fn send_disk_file(out: &mut Vec<u8>, f: &File, q: &Req, head: bool, keep: bool) 
     }
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 async fn stream_disk(s: &mut TcpStream, path: &Path, offset: u64, len: u64) -> bool {
+    use std::os::fd::AsRawFd;
+    let f = match tokio::fs::File::open(path).await {
+        Ok(f) => f.into_std().await,
+        Err(_) => return false,
+    };
+    let (sock, file) = (s.as_raw_fd(), f.as_raw_fd());
+    let mut off = offset as libc::off_t;
+    let end = off + len as libc::off_t;
+    while off < end {
+        let want = (end - off).min(1 << 20) as usize;
+        let sent = s.async_io(tokio::io::Interest::WRITABLE, || {
+            match unsafe { libc::sendfile(sock, file, &mut off, want) } {
+                n if n < 0 => Err(io::Error::last_os_error()),
+                n => Ok(n),
+            }
+        });
+        match timeout(WRITE_TIMEOUT, sent).await {
+            Ok(Ok(n)) if n > 0 => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+async fn stream_disk(s: &mut TcpStream, path: &Path, offset: u64, len: u64) -> bool {
+    use tokio::io::AsyncSeekExt;
     let mut f = match tokio::fs::File::open(path).await {
         Ok(f) => f,
         Err(_) => return false,
