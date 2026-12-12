@@ -2078,7 +2078,7 @@ fn die_listen(port: u16, e: &io::Error) -> ! {
             .unwrap_or_else(|_| "<binary>".to_owned());
         eprintln!(
             "listen on :{port}: permission denied\n\
-             run as root, `sudo setcap cap_net_bind_service=+ep {bin}`, or set PORT=8080 behind a reverse proxy"
+             run as root, `sudo setcap cap_net_bind_service=+ep {bin}`"
         );
     } else if addr_in_use(e) {
         eprintln!("listen on :{port}: port {port} is already in use");

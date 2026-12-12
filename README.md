@@ -8,52 +8,22 @@ This server is meant to run on port 80 behind Cloudflare. Cloudflare connects to
 
 ## Contents
 
-- [Which version should I use?](#which-version-should-i-use)
 - [Quick start (5 minutes)](#quick-start-5-minutes)
+- [Which version should I use?](#which-version-should-i-use)
 - [Using Cloudflare](#using-cloudflare)
 - [Keep it running](#keep-it-running)
+- [Firewall](#firewall)
 - [Settings](#settings)
 - [Other systems](#other-systems)
 - [Troubleshooting / FAQ](#troubleshooting--faq)
 - [Benchmarks](#benchmarks)
 - [License](#license)
 
-## Which version should I use?
-
-There are eight folders. Each one is a complete copy of the same server. The only difference is the settings block at the top of that folder's `main.rs` (how long browsers may keep files, and whether text is compressed).
-
-**Use `cache-all` for most sites.** Browsers are told to keep pages for five minutes and every other file for a year, and text is compressed, so pages load quickly. The steps below build that folder.
-
-Compression here means [Brotli](https://github.com/google/brotli), and gzip when the browser does not accept Brotli. The server shrinks text such as HTML, CSS, JavaScript, SVG, and JSON before sending it. Brotli is sent when the request accepts it. Gzip is sent when the request accepts gzip and not Brotli. The file is sent unchanged otherwise, and the response includes `Vary: Accept-Encoding`. Most pictures, plus video, audio, and zip files, are sent unchanged. Folder names with `no-compression` send every file unchanged and use less CPU while starting.
-
-| Folder | In one sentence |
-|---|---|
-| `cache-all` | **Recommended.** Browsers keep pages for five minutes and every other file for a year, and text is compressed. |
-| `cache-assets-only` | Pages are checked on every visit, while pictures, CSS, and JavaScript are kept for a year, with text compressed. |
-| `cache-1-minute` | Pages are kept for one minute, pictures, CSS, and JavaScript for a year, with text compressed. |
-| `no-cache` | Every file is sent fresh, with no browser cache and no compression, which is handy while you are testing. |
-| `no-cache+compression` | Every file is sent fresh, and text is compressed so downloads are smaller. |
-| `cache-all-no-compression` | Browsers keep pages for five minutes and every other file for a year, and the server does no compressing of its own. |
-| `cache-assets-only-no-compression` | Pages stay fresh, pictures, CSS, and JavaScript are kept for a year, and nothing is compressed by the server. |
-| `cache-1-minute-no-compression` | Pages are kept for one minute, pictures, CSS, and JavaScript for a year, with no compression. |
-
-To use a folder other than `cache-all`, use that folder's name everywhere the steps say `cache-all`.
-
-A few details that apply to every folder:
-
-- The six `cache-*` folders send an **ETag** (a fingerprint of the file). When the browser already has that exact file, the server answers `304 Not Modified` and skips sending the file again. The two `no-cache` folders skip ETags on purpose.
-- `cache-all` and `cache-all-no-compression` send HTML with `Cache-Control: public, max-age=300, stale-while-revalidate=60, stale-if-error=86400, no-transform`. A browser may reuse a page for five minutes, then for one more minute while it checks for a new copy, and for a day if the server cannot be reached. Pictures, CSS, JavaScript, and other files stay cached for a year.
-- On the compression versions, the site answers as soon as the files are loaded. A stronger Brotli and gzip pass finishes in the background shortly after.
-- `/about` and `/about/` both open `about/index.html` when that file exists.
-- A request for `/favicon.ico`, when that file is not in the site folder and `favicon.png` is, is answered with `301` to `/favicon.png`.
-- Video and audio can start in the middle of the file (byte ranges). Safari on iPhone, iPad, and Mac needs this to play media at all.
-- After you change a file on disk, restart the server so it reads the new copy. With `cache-all`, browsers keep pages for five minutes and pictures, CSS, and JavaScript for a year. When you change a picture or stylesheet, give it a new name or add a version to the link, such as `style.css?v=2`. A changed page is picked up within five minutes. If Cloudflare is also caching that file, purge its cache too (see [Using Cloudflare](#using-cloudflare)).
-
 ## Quick start (5 minutes)
 
-These steps are for a fresh **Ubuntu** or **Debian** server. You end with `cache-all` listening on port **80**, which is the only port this server should use.
+These steps are for a fresh **Ubuntu** or **Debian** server. You end with `cache-all` listening on port **80**, which is the only port this server should use. The site folder is `/root/www`. You do not set a folder.
 
-Port 80 is reserved for the administrator account (**root**). If you are not root, start the server with `sudo`, or grant the program permission with `setcap`, as in the start step. Both ways still use port 80. If a command says `sudo: command not found`, you are already root, so run the `apt` lines without `sudo`.
+Port 80 is reserved for the administrator account (**root**). If you are not root, start the server with `sudo`, or grant the program permission with `setcap`, as in the start step. Both ways still use port 80. If a command says `sudo: command not found`, you are already root: run that command without `sudo`.
 
 ### 1. Install the tools
 
@@ -80,7 +50,7 @@ git clone https://github.com/dumptcp/rawrustwebserver
 
 ### 3. Open the cache-all folder
 
-`cache-all` is the version most people should run.
+`cache-all` is the version most people should run. The next section is how to pick a different folder. To use one, use that folder's name everywhere these steps say `cache-all`.
 
 ```bash
 cd "$HOME/rawrustwebserver/cache-all"
@@ -101,13 +71,13 @@ cd "$HOME/rawrustwebserver/cache-all"
 cargo build --release --locked
 ```
 
-### 5. Add your website files
+### 5. Put your website in `/root/www`
 
-The server reads files from a folder you choose. The setting is called `ROOT`. This step creates `$HOME/www` and a one-page test site. Replace `index.html` with your real site when you are ready (upload with `scp`, or with an SFTP app such as WinSCP, FileZilla, or MobaXterm). The home page must be named `index.html` and must sit directly inside that folder.
+The server reads `/root/www`. This step creates that folder and a one-page test site. Replace `index.html` with your real site when you are ready (upload with `scp`, or with an SFTP app such as WinSCP, FileZilla, or MobaXterm, into `/root/www`). The home page must be named `index.html` and must sit directly inside `/root/www`.
 
 ```bash
-mkdir -p "$HOME/www"
-cat > "$HOME/www/index.html" << 'EOF'
+sudo mkdir -p /root/www
+sudo tee /root/www/index.html >/dev/null << 'EOF'
 <!DOCTYPE html>
 <html>
 <head><title>It works</title></head>
@@ -116,41 +86,84 @@ cat > "$HOME/www/index.html" << 'EOF'
 EOF
 ```
 
+The site folder looks like this:
+
+```text
+/root/www/
+└── index.html
+```
+
+The program stays in `cache-all/target/release/rawstatic`. `cloudflare.conf` stays in the repository root, next to the version folders.
+
 Names that start with `.` are hidden, except a top-level `.well-known` folder (used by Let's Encrypt and similar tools). Symbolic links are skipped.
 
 ### 6. Start the server
 
-Stay in `cache-all`. This listens on port 80 and serves `$HOME/www`. Leave the terminal open. When it is ready it prints `listening on ...`. It does not return to a prompt. That means it is running.
+Stay in `cache-all`. This listens on port 80 and serves `/root/www`. Leave the terminal open. When it is ready it prints `listening on ...`. It does not return to a prompt. That means it is running.
 
-`sudo` runs the program as root so it can use port 80:
+`sudo` runs the program as root so it can use port 80 and read `/root/www`:
 
 ```bash
 cd "$HOME/rawrustwebserver/cache-all"
-sudo ROOT="$HOME/www" ./target/release/rawstatic
+sudo ./target/release/rawstatic
 ```
 
-If you are not root and would rather start it as yourself, grant this copy of the program permission to use port 80, then start it without `sudo`. Rebuilding replaces the file, so run `setcap` again after every build:
+If you are already root, leave `sudo` off.
+
+If you are not root and would rather start it as yourself, grant this copy of the program permission to use port 80. The program still reads `/root/www`, so that account must be allowed to read it. Rebuilding replaces the file, so run `setcap` again after every build:
 
 ```bash
 cd "$HOME/rawrustwebserver/cache-all"
 sudo setcap cap_net_bind_service=+ep ./target/release/rawstatic
-ROOT="$HOME/www" ./target/release/rawstatic
+./target/release/rawstatic
 ```
-
-If you are already root, leave `sudo` off. If you also leave `ROOT` unset, the folder is `/root/www`. Put `index.html` there.
 
 ### 7. Check that it works
 
-Open a **second** SSH session. The first one is busy running the server. `curl` asks the server for the page headers. You want a line that says `HTTP/1.1 200 OK`. `hostname -I` prints this machine's addresses. In a browser on your own computer, open `http://THAT_ADDRESS/`.
+Open a **second** SSH session. The first one is busy running the server.
 
 ```bash
-curl -I http://127.0.0.1/
-hostname -I
+curl -s http://127.0.0.1/ | head
 ```
+
+That should show your page.
 
 Press `Ctrl+C` in the server's terminal to stop it. It stops taking new visitors, lets downloads already in progress finish (for up to 30 seconds), then exits.
 
 Leave the server running and set up Cloudflare next. That is how visitors reach the site.
+
+## Which version should I use?
+
+There are eight folders. Each one is a complete copy of the same server. The only difference is the settings block at the top of that folder's `main.rs` (how long browsers may keep files, and whether text is compressed).
+
+**Use `cache-all` for most sites.** Browsers are told to keep pages for five minutes and every other file for a year, and text is compressed, so pages load quickly. The quick start builds that folder.
+
+Pages that change daily go with `cache-1-minute`, pages that must be fresh on every visit go with `cache-assets-only`, and if unsure use `cache-all`.
+
+Compression here means [Brotli](https://github.com/google/brotli), and gzip when the browser does not accept Brotli. The server shrinks text such as HTML, CSS, JavaScript, SVG, and JSON before sending it. Brotli is sent when the request accepts it. Gzip is sent when the request accepts gzip and not Brotli. The file is sent unchanged otherwise, and the response includes `Vary: Accept-Encoding`. Most pictures, plus video, audio, and zip files, are sent unchanged. Folder names with `no-compression` send every file unchanged and use less CPU while starting.
+
+| Folder | In one sentence |
+|---|---|
+| `cache-all` | **Recommended.** Browsers keep pages for five minutes and every other file for a year, and text is compressed. |
+| `cache-assets-only` | Pages are checked on every visit, while pictures, CSS, and JavaScript are kept for a year, with text compressed. |
+| `cache-1-minute` | Pages are kept for one minute, pictures, CSS, and JavaScript for a year, with text compressed. |
+| `no-cache` | Every file is sent fresh, with no browser cache and no compression, which is handy while you are testing. |
+| `no-cache+compression` | Every file is sent fresh, and text is compressed so downloads are smaller. |
+| `cache-all-no-compression` | Browsers keep pages for five minutes and every other file for a year, and the server does no compressing of its own. |
+| `cache-assets-only-no-compression` | Pages stay fresh, pictures, CSS, and JavaScript are kept for a year, and nothing is compressed by the server. |
+| `cache-1-minute-no-compression` | Pages are kept for one minute, pictures, CSS, and JavaScript for a year, with no compression. |
+
+To use a folder other than `cache-all`, use that folder's name everywhere the quick start says `cache-all`.
+
+A few details that apply to every folder:
+
+- The six `cache-*` folders send an **ETag** (a fingerprint of the file). When the browser already has that exact file, the server answers `304 Not Modified` and skips sending the file again. The two `no-cache` folders skip ETags on purpose.
+- `cache-all` and `cache-all-no-compression` send HTML with `Cache-Control: public, max-age=300, stale-while-revalidate=60, stale-if-error=86400, no-transform`. A browser may reuse a page for five minutes, then for one more minute while it checks for a new copy, and for a day if the server cannot be reached. Pictures, CSS, JavaScript, and other files stay cached for a year.
+- On the compression versions, the site answers as soon as the files are loaded. A stronger Brotli and gzip pass finishes in the background shortly after.
+- `/about` and `/about/` both open `about/index.html` when that file exists.
+- A request for `/favicon.ico`, when that file is not in the site folder and `favicon.png` is, is answered with `301` to `/favicon.png`.
+- Video and audio can start in the middle of the file (byte ranges). Safari on iPhone, iPad, and Mac needs this to play media at all.
+- After you change a file on disk, restart the server so it reads the new copy. With `cache-all`, browsers keep pages for five minutes and pictures, CSS, and JavaScript for a year. When you change a picture or stylesheet, give it a new name or add a version to the link, such as `style.css?v=2`. A changed page is picked up within five minutes. If Cloudflare is also caching that file, purge its cache too (see [Using Cloudflare](#using-cloudflare)).
 
 ## Using Cloudflare
 
@@ -167,54 +180,11 @@ Cloudflare caches images, CSS, JavaScript, fonts, video, and audio by default. I
 
 The folders that compress text send `Cache-Control: no-transform` on every file. That tells Cloudflare to pass the file on exactly as the server sent it. Cloudflare then keeps the file's ETag (so `304` replies still work), does not compress it a second time, and does not insert its own scripts into your pages. Cloudflare's **JavaScript Detections** (Security → Bots) and the automatic **Web Analytics** script are therefore not added on those folders. The folders that do not compress text add `no-transform` only to files that are already compressed (images except SVG and ICO, video, audio, WOFF/WOFF2 fonts, PDFs, and zip files). CSS, JavaScript, SVG, ICO, and TTF/OTF fonts stay open so Cloudflare can compress them. HTML in `cache-all-no-compression` is the exception: its five-minute header includes `no-transform`. On the other folders that do not compress text, JavaScript Detections removes the ETag from pages. Turn JavaScript Detections off, and turn off **Bot Fight Mode** (it turns JavaScript Detections on), when you want those pages answered with `304`.
 
-### The firewall file
-
-`cloudflare.conf` (in the repository root, next to the version folders) is a Linux **nftables** firewall. After you load it, only [Cloudflare's addresses](https://www.cloudflare.com/ips/) can open port 80. SSH still works. Other visitors are dropped. It replaces the `inet webfw` table and leaves every other firewall table alone, including Docker's.
-
-Load it only after the domain is **Proxied** through Cloudflare. Otherwise nobody can open the site, because the file drops anyone who is not Cloudflare.
-
-> **Warning:** set `SSH_PORT` to the port you actually use to log in (22 unless you changed it). Leave `WEB_PORT` at 80. A wrong `SSH_PORT` locks you out of SSH. Keep your current SSH window open, and test a second login before you close it. If the second login fails, fix the file from the window that is still open, or use your hosting provider's web console.
-
-Open `cloudflare.conf` and check the two lines near the top. Change `SSH_PORT` only when you log in on a different port. Leave `WEB_PORT` at 80:
-
-```
-define SSH_PORT = 22
-define WEB_PORT = 80
-```
-
-Install the firewall tool if the server does not have it yet, then load the file:
-
-```bash
-sudo apt install -y nftables
-sudo nft -f "$HOME/rawrustwebserver/cloudflare.conf"
-```
-
-Check that the table is there:
-
-```bash
-sudo nft list table inet webfw
-```
-
-The rules are gone after a reboot unless you save them. Copying this file to `/etc/nftables.conf` makes it the firewall that loads on boot. If that file already has rules you need, merge them in before you copy, or skip these two commands and load `cloudflare.conf` by hand after each reboot.
-
-```bash
-sudo cp "$HOME/rawrustwebserver/cloudflare.conf" /etc/nftables.conf
-sudo systemctl enable nftables
-```
-
-Loading the file again replaces only the `inet webfw` table, so it is safe to repeat after you set `SSH_PORT`. Remove just this firewall with:
-
-```bash
-sudo nft delete table inet webfw
-```
-
-`sudo nft flush ruleset` clears every firewall table on the machine, including tables this file did not create. Delete `inet webfw` when you only want this file gone.
-
-Cloudflare's address list changes rarely. When it does, update both lists in `cloudflare.conf` from [cloudflare.com/ips](https://www.cloudflare.com/ips/) and load the file again.
+When the domain is proxied, load the firewall so only Cloudflare can open port 80. See [Firewall](#firewall).
 
 ## Keep it running
 
-Closing SSH stops a program you started in that window. Pick one of the two options below.
+Closing SSH stops a program you started in that window. `screen` survives logout but not a reboot. Pick one of the two options below. systemd is the optional way to also start the site at boot.
 
 ### screen (simplest)
 
@@ -225,10 +195,10 @@ cd "$HOME/rawrustwebserver/cache-all"
 screen -S website
 ```
 
-You are now inside that session. Start the server on port 80 the same way as before:
+You are now inside that session. Start the server on port 80 the same way as before. It reads `/root/www`:
 
 ```bash
-sudo ROOT="$HOME/www" ./target/release/rawstatic
+sudo ./target/release/rawstatic
 ```
 
 Leave it running in the background: press `Ctrl+A`, release both keys, then press `D`. You are back at a normal prompt, and the server is still going.
@@ -241,9 +211,9 @@ screen -rx website
 
 ### systemd (starts when the machine boots)
 
-systemd is Linux's service manager. The file below starts the site on boot and restarts it if it crashes. It is optional. `screen` is enough for most people.
+systemd is Linux's service manager. The file below starts the site on boot and restarts it if it crashes. It is optional. `screen` is enough until the machine reboots.
 
-Replace every `youruser` with your account name. On Ubuntu the group name is usually the same as the user name. That account must be allowed to read the program and the site folder. `AmbientCapabilities` lets that user listen on port 80.
+The service runs as root, so it can listen on port 80 and read `/root/www`. You do not set a folder. Replace every `youruser` with the account that cloned the repository. If that account is root, the home folder is `/root`.
 
 Create `/etc/systemd/system/rawstatic.service`:
 
@@ -253,11 +223,7 @@ Description=rawstatic website
 After=network.target
 
 [Service]
-User=youruser
-Group=youruser
 WorkingDirectory=/home/youruser/rawrustwebserver/cache-all
-Environment=ROOT=/home/youruser/www
-AmbientCapabilities=CAP_NET_BIND_SERVICE
 ExecStart=/home/youruser/rawrustwebserver/cache-all/target/release/rawstatic
 Restart=on-failure
 
@@ -281,19 +247,72 @@ sudo systemctl start rawstatic
 sudo journalctl -u rawstatic -f
 ```
 
+## Firewall
+
+`cloudflare.conf` (in the repository root, next to the version folders) is a Linux **nftables** firewall. After you load it, only [Cloudflare's addresses](https://www.cloudflare.com/ips/) can open port 80. SSH still works. Other visitors are dropped. It replaces the `inet webfw` table and leaves every other firewall table alone, including Docker's.
+
+Load it only after the domain is **Proxied** through Cloudflare. Otherwise nobody can open the site, because the file drops anyone who is not Cloudflare.
+
+Before you edit `SSH_PORT`, check the port SSH is using:
+
+```bash
+sudo ss -ltnp | grep sshd
+```
+
+The number after the colon is your SSH port. An address like `0.0.0.0:22` or `*:2222` means the port is 22 or 2222.
+
+> **Warning:** set `SSH_PORT` to that port (22 unless you changed it). Leave `WEB_PORT` at 80. A wrong `SSH_PORT` locks you out of SSH. Keep your current SSH window open, and test a second login before you close it. If the second login fails, fix the file from the window that is still open, or use your hosting provider's web console.
+
+Open `cloudflare.conf` and check the two lines near the top. Change `SSH_PORT` to the number from the check above. Leave `WEB_PORT` at 80:
+
+```
+define SSH_PORT = 22
+define WEB_PORT = 80
+```
+
+Install the firewall tool if the server does not have it yet, then load the file:
+
+```bash
+sudo apt install -y nftables
+sudo nft -f "$HOME/rawrustwebserver/cloudflare.conf"
+```
+
+View the loaded rules:
+
+```bash
+sudo nft list table inet webfw
+```
+
+The rules are gone after a reboot unless you save them. Copying this file to `/etc/nftables.conf` makes it the firewall that loads on boot. If that file already has rules you need, merge them in before you copy, or skip these two commands and load `cloudflare.conf` by hand after each reboot.
+
+```bash
+sudo cp "$HOME/rawrustwebserver/cloudflare.conf" /etc/nftables.conf
+sudo systemctl enable nftables
+```
+
+Loading the file again replaces only the `inet webfw` table, so it is safe to repeat after you set `SSH_PORT`. Remove just this firewall with:
+
+```bash
+sudo nft delete table inet webfw
+```
+
+`sudo nft flush ruleset` clears every firewall table on the machine, including tables this file did not create. Delete `inet webfw` when you only want this file gone.
+
+Cloudflare's address list changes rarely. When it does, update both lists in `cloudflare.conf` from [cloudflare.com/ips](https://www.cloudflare.com/ips/) and load the file again.
+
 ## Settings
 
 Settings are environment variables: words you put on the same line, in front of the program. Anything you leave off uses the default. A bad value prints `bad NAME: ...` and the program exits.
 
 ```bash
-sudo ROOT="$HOME/www" CACHE_MEMORY=512M ./target/release/rawstatic
+sudo CACHE_MEMORY=512M ./target/release/rawstatic
 ```
 
 Usable memory means the smaller of the machine's RAM and any container memory limit. If the RAM size cannot be read, the server uses 1 GiB. On startup it prints that memory, the connection limit, the header budget, and (once files are loaded) how many files are cached in RAM versus read from disk.
 
 | Name | Default | What it does | Example |
 |---|---|---|---|
-| `ROOT` | `/root/www` | The folder your site files are in. Set this to the folder that contains `index.html`. The default is root's home, which fits after you log in as root. | `ROOT="$HOME/www"` |
+| `ROOT` | `/root/www` | The folder your site files are in. The quick start uses `/root/www` and does not set this. The home page is `index.html` in that folder. | `ROOT=/root/www` |
 | `KEEP_ALIVE` | `120` | How many seconds an idle connection stays open. The smallest value used is 1. The default is 120 seconds so idle sockets are not held for Cloudflare's 900 second origin keep-alive. | `KEEP_ALIVE=60` |
 | `CACHE_MEMORY` | A quarter of usable memory | How much RAM file bodies and their compressed copies may use together. A plain byte count, or a 1024-based size: `512M`, `2G`, `512MB`, `1GiB`. Files that do not fit are read from disk when someone asks for them, and those copies are not compressed. A site larger than RAM still starts. | `CACHE_MEMORY=512M` |
 | `MAX_IN_MEMORY` | `2097152` (2 MB) | One file larger than this is always read from disk, even when `CACHE_MEMORY` has room. A plain number of bytes. `2M` is not accepted here. | `MAX_IN_MEMORY=10485760` |
@@ -306,7 +325,7 @@ A few limits are fixed in the program. Before the first request, 10 seconds of s
 
 ## Other systems
 
-The same `cache-all` build works on macOS, FreeBSD, and Windows. `cloudflare.conf` is Linux only.
+The same `cache-all` build works on macOS, FreeBSD, and Windows. `cloudflare.conf` is Linux only. The site folder is `/root/www` on each of these, the same default as Linux. Create it the same way as the quick start, then start the program with nothing else set. Port 80 needs an administrator.
 
 **macOS.** Install the Xcode command line tools, then Rust:
 
@@ -316,7 +335,13 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 . "$HOME/.cargo/env"
 ```
 
-Clone the repository, `cd` into `cache-all`, and run `cargo build --release --locked`, as on Linux. Port 80 needs `sudo`.
+Clone the repository, `cd` into `cache-all`, and run `cargo build --release --locked`, as on Linux. Put `index.html` in `/root/www`. Port 80 needs `sudo`:
+
+```bash
+sudo ./target/release/rawstatic
+```
+
+Check with `curl -s http://127.0.0.1/ | head`. That should show your page.
 
 **FreeBSD.** As root, install `curl`, `git`, and a C compiler from packages, then Rust the same way:
 
@@ -326,33 +351,40 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 . "$HOME/.cargo/env"
 ```
 
-Build and run as on Linux. Port 80 needs root.
+Build and run as on Linux. Put `index.html` in `/root/www`. Port 80 needs root. Check with `curl -s http://127.0.0.1/ | head`. That should show your page.
 
-**Windows.** Install Rust from [https://rustup.rs](https://rustup.rs). In the `cache-all` folder run `cargo build --release --locked`. The program is `target\release\rawstatic.exe`. Windows listens with one socket for the whole machine. Linux, macOS, and FreeBSD use one listener per CPU core. In Command Prompt, from the `cache-all` folder:
+**Windows.** Install Rust from [https://rustup.rs](https://rustup.rs). In the `cache-all` folder run `cargo build --release --locked`. The program is `target\release\rawstatic.exe`. Windows listens with one socket for the whole machine. Linux, macOS, and FreeBSD use one listener per CPU core. The default folder `/root/www` is `\root\www` on the current drive. When that drive is `C:`, create `C:\root\www`, put `index.html` directly in it, and do not set `ROOT`. In an Administrator Command Prompt, from the `cache-all` folder:
 
 ```bat
-set ROOT=C:\www
 target\release\rawstatic.exe
 ```
 
-Open Command Prompt as Administrator so the program can listen on port 80. Put `index.html` in `C:\www` first. There is no Unix open-file limit to raise on Windows. Without `MAX_CONNECTIONS`, there is no connection cap.
+There is no Unix open-file limit to raise on Windows. Without `MAX_CONNECTIONS`, there is no connection cap.
 
 ## Troubleshooting / FAQ
 
 ### Permission denied on port 80
 
-The server prints `listen on :80: permission denied`. Port 80 needs the administrator account. Start it with `sudo`:
+The server prints:
+
+```text
+listen on :80: permission denied
+run as root, `sudo setcap cap_net_bind_service=+ep /home/youruser/rawrustwebserver/cache-all/target/release/rawstatic`
+```
+
+The path on the second line is the program you started. Port 80 needs the administrator account. Start it with `sudo`. It reads `/root/www`:
 
 ```bash
 cd "$HOME/rawrustwebserver/cache-all"
-sudo ROOT="$HOME/www" ./target/release/rawstatic
+sudo ./target/release/rawstatic
 ```
 
-Or grant this copy of the program permission to use port 80, then start it as yourself. Run `setcap` again after every rebuild:
+Or grant this copy of the program permission to use port 80, then start it as yourself. That account must be able to read `/root/www`. Run `setcap` again after every rebuild:
 
 ```bash
 cd "$HOME/rawrustwebserver/cache-all"
 sudo setcap cap_net_bind_service=+ep ./target/release/rawstatic
+./target/release/rawstatic
 ```
 
 ### Port already in use
@@ -371,11 +403,11 @@ If the list shows an older copy of this server, stop it (`Ctrl+C`, or `sudo syst
 
 ### 404, or "no files found"
 
-The server only serves files inside `ROOT`. If that folder is missing or empty, it prints `no files found under ...` and exits. The default `ROOT` is `/root/www`, so a start command that forgets `ROOT` looks in root's home, not in your home.
+The server only serves files inside `/root/www` (the `ROOT` default). If that folder is missing or empty, it prints `no files found under /root/www` and exits.
 
-If the server stays running and the browser shows **404**, the requested file is not in that folder. The home page has to be `index.html` directly inside `ROOT`, not in a subfolder. The account that starts the server has to be allowed to read the folder. Names that start with `.` are hidden, except a top-level `.well-known` folder. Symbolic links are skipped.
+If the server stays running and a URL comes back as **404**, the requested file is not in that folder. The home page has to be `index.html` directly inside `/root/www`, not in a subfolder. The account that starts the server has to be allowed to read the folder. Names that start with `.` are hidden, except a top-level `.well-known` folder. Symbolic links are skipped.
 
-To show your own missing-page, put a `404.html` in the top of the site folder. Inside it, start links to CSS and images with `/` (for example `/style.css`), because that page is shown at many different addresses.
+To show your own missing-page, put a `404.html` in the top of `/root/www`. Inside it, start links to CSS and images with `/` (for example `/style.css`), because that page is shown at many different addresses.
 
 ### Out of memory, or CACHE_MEMORY
 
@@ -385,17 +417,17 @@ If the machine is small and the process is killed while starting, give it a smal
 
 ```bash
 cd "$HOME/rawrustwebserver/cache-all"
-sudo CACHE_MEMORY=128M ROOT="$HOME/www" ./target/release/rawstatic
+sudo CACHE_MEMORY=128M ./target/release/rawstatic
 ```
 
 `CACHE_MEMORY` accepts sizes such as `128M` and `1G`. `MAX_IN_MEMORY` and `HEAD_MEMORY` are plain byte counts.
 
 ### A browser cannot connect, but curl on the server works
 
-`curl` to `127.0.0.1` talks to the program on this machine, so it still works when `cloudflare.conf` is loaded. A line that says `HTTP/1.1 200 OK` means the server is running:
+`curl` to `127.0.0.1` talks to the program on this machine, so it still works when `cloudflare.conf` is loaded. This should show your page:
 
 ```bash
-curl -I http://127.0.0.1/
+curl -s http://127.0.0.1/ | head
 ```
 
 If you loaded `cloudflare.conf`, only Cloudflare can reach port 80. That is what the file is for. A browser pointed at the server's IP address is not Cloudflare, so it will not connect. Visitors open the site by its domain after the DNS record is **Proxied** (see [Using Cloudflare](#using-cloudflare)).
@@ -405,6 +437,8 @@ If you loaded the file before the domain was proxied, nobody outside Cloudflare 
 ```bash
 sudo nft delete table inet webfw
 ```
+
+To view the loaded rules, run `sudo nft list table inet webfw`. See [Firewall](#firewall).
 
 ### How to stop
 
@@ -416,7 +450,7 @@ sudo systemctl stop rawstatic
 
 ### How to update
 
-Website files: replace the files in your `ROOT` folder, then stop the server and start it again. You do not need to build again for a file change.
+Website files: replace the files in `/root/www`, then stop the server and start it again. You do not need to build again for a file change.
 
 The program itself: pull the new code, build again, then stop the old process and start the new one.
 
@@ -450,6 +484,7 @@ Pages can load fonts, images, styles, scripts, videos, API calls, and embeds suc
 The rule is the `Content-Security-Policy` header. To make it stricter, open `main.rs`, find `CONTENT_SECURITY_POLICY_VALUE`, and replace `https:` with the sites you use. Build again with `cargo build --release --locked` and restart.
 
 Every response also sends `Strict-Transport-Security` for one year on your domain only. Subdomains are not included. `Permissions-Policy` is `interest-cohort=(), browsing-topics=()`, so camera, microphone, location, payment, autoplay, fullscreen, and picture-in-picture stay available. `Cross-Origin-Opener-Policy` is `same-origin-allow-popups`, so a sign-in or payment window can still return to the page.
+
 
 ## Benchmarks
 
