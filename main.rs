@@ -61,7 +61,6 @@ fn mode() -> &'static Mode {
 use std::{
     cell::RefCell,
     collections::HashMap,
-    hash::{BuildHasherDefault, Hasher},
     io::Write,
     io::{self, IoSlice, Read},
     mem::MaybeUninit,
@@ -77,7 +76,6 @@ use std::{
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use http::StatusCode;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
@@ -536,59 +534,32 @@ where
     }
 }
 
+/// Reads a size such as 1048576, 512M, 2G or 2GiB.
 fn env_bytes(key: &str, fallback: usize) -> usize {
-    match std::env::var(key) {
-        Ok(v) if !v.is_empty() => parse_byte_size(&v).unwrap_or_else(|e| {
-            eprintln!("bad {key}: {e}");
-            std::process::exit(1);
-        }),
-        _ => fallback,
-    }
-}
-
-fn parse_byte_size(raw: &str) -> Result<usize, String> {
-    let s = raw.trim();
-    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return Err(format!(
-            "expected a number of bytes such as 512M or 2G, got {raw:?}"
-        ));
-    }
-    let n: u64 = s[..digits]
-        .parse()
-        .map_err(|_| format!("expected a number of bytes such as 512M or 2G, got {raw:?}"))?;
-    let suffix = s[digits..].trim();
-    let mul: u64 = match suffix {
-        "" | "B" | "b" => 1,
-        "K" | "k" | "KB" | "kb" | "KiB" | "kib" => 1024,
-        "M" | "m" | "MB" | "mb" | "MiB" | "mib" => 1024 * 1024,
-        "G" | "g" | "GB" | "gb" | "GiB" | "gib" => 1024 * 1024 * 1024,
-        "T" | "t" | "TB" | "tb" | "TiB" | "tib" => 1024 * 1024 * 1024 * 1024,
-        _ => {
-            return Err(format!(
-                "unknown size suffix {suffix:?} in {raw:?} (use 512M, 2G, or a plain byte count)"
-            ));
-        }
+    let Some(raw) = std::env::var(key).ok().filter(|v| !v.is_empty()) else {
+        return fallback;
     };
-    let bytes = n
-        .checked_mul(mul)
-        .ok_or_else(|| format!("{raw:?} overflows"))?;
-    usize::try_from(bytes).map_err(|_| format!("{raw:?} overflows"))
+    let digits = raw.trim().trim_end_matches(|c: char| !c.is_ascii_digit());
+    let shift = match raw.trim()[digits.len()..]
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "" | "B" => Some(0),
+        "K" | "KB" | "KIB" => Some(10),
+        "M" | "MB" | "MIB" => Some(20),
+        "G" | "GB" | "GIB" => Some(30),
+        "T" | "TB" | "TIB" => Some(40),
+        _ => None,
+    };
+    let bytes = shift.and_then(|shift| digits.parse::<usize>().ok()?.checked_mul(1 << shift));
+    bytes.unwrap_or_else(|| {
+        eprintln!("bad {key}: use a size such as 512M or 2G, got {raw}");
+        std::process::exit(1);
+    })
 }
 
-fn fmt_bytes(n: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * 1024;
-    if n >= MIB {
-        format!("{n} bytes ({} MiB)", n / MIB)
-    } else if n >= KIB {
-        format!("{n} bytes ({} KiB)", n / KIB)
-    } else {
-        format!("{n} bytes")
-    }
-}
-
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Variant {
     body: Bytes,
     enc: Option<&'static str>,
@@ -609,38 +580,7 @@ struct File {
     is_404_page: bool,
 }
 
-#[derive(Default)]
-struct FxHasher(u64);
-impl FxHasher {
-    #[inline]
-    fn add(&mut self, w: u64) {
-        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-impl Hasher for FxHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for c in chunks {
-            self.add(u64::from_le_bytes(*c));
-        }
-        if !rest.is_empty() {
-            let mut last = [0u8; 8];
-            last[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(last));
-        }
-    }
-    #[inline]
-    fn write_u8(&mut self, b: u8) {
-        self.add(u64::from(b));
-    }
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-type Files = HashMap<String, Arc<File>, BuildHasherDefault<FxHasher>>;
+type Files = HashMap<String, Arc<File>>;
 
 fn is_folder_key(key: &str) -> bool {
     key.is_empty() || key.ends_with('/')
@@ -653,11 +593,20 @@ fn push_header(h: &mut Vec<u8>, name: &str, value: &str) {
     h.extend_from_slice(b"\r\n");
 }
 
-fn status_line(h: &mut Vec<u8>, code: StatusCode) {
+const OK: &str = "200 OK";
+const PARTIAL_CONTENT: &str = "206 Partial Content";
+const MOVED_PERMANENTLY: &str = "301 Moved Permanently";
+const NOT_MODIFIED: &str = "304 Not Modified";
+const BAD_REQUEST: &str = "400 Bad Request";
+const NOT_FOUND: &str = "404 Not Found";
+const METHOD_NOT_ALLOWED: &str = "405 Method Not Allowed";
+const RANGE_NOT_SATISFIABLE: &str = "416 Range Not Satisfiable";
+const REQUEST_HEADER_FIELDS_TOO_LARGE: &str = "431 Request Header Fields Too Large";
+const NOT_IMPLEMENTED: &str = "501 Not Implemented";
+
+fn status_line(h: &mut Vec<u8>, status: &str) {
     h.extend_from_slice(b"HTTP/1.1 ");
-    h.extend_from_slice(code.as_str().as_bytes());
-    h.push(b' ');
-    h.extend_from_slice(code.canonical_reason().unwrap_or("").as_bytes());
+    h.extend_from_slice(status.as_bytes());
     h.extend_from_slice(b"\r\n");
 }
 
@@ -693,11 +642,7 @@ fn file_headers(h: &mut Vec<u8>, f: &File, enc: Option<&str>, content_range: Opt
 
 fn build_variant(f: &File, body: Bytes, enc: Option<&'static str>) -> Variant {
     let mut h = Vec::with_capacity(1024);
-    let code = if f.is_404_page {
-        StatusCode::NOT_FOUND
-    } else {
-        StatusCode::OK
-    };
+    let code = if f.is_404_page { NOT_FOUND } else { OK };
     status_line(&mut h, code);
     push_header(&mut h, "content-length", &body.len().to_string());
     file_headers(&mut h, f, enc, None);
@@ -722,14 +667,7 @@ fn pick_table(f: &File, gz: Option<Bytes>, br: Option<Bytes>) -> PickTable {
     [original, gzip, brotli]
 }
 
-fn placeholder() -> PickTable {
-    std::array::from_fn(|_| Variant {
-        body: Bytes::new(),
-        enc: None,
-        head: Bytes::new(),
-    })
-}
-
+#[derive(Default)]
 struct LoadStats {
     cached_files: usize,
     cached_bytes: usize,
@@ -737,17 +675,16 @@ struct LoadStats {
     disk_bytes: usize,
 }
 
+/// Builds the ready-to-send answers for a file and wraps it for sharing.
+fn finished(mut f: File, gz: Option<Bytes>, br: Option<Bytes>) -> Arc<File> {
+    f.pick = ArcSwap::from_pointee(pick_table(&f, gz, br));
+    Arc::new(f)
+}
+
 fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadStats) {
     let mut files = Files::default();
-    let mut stats = LoadStats {
-        cached_files: 0,
-        cached_bytes: 0,
-        disk_files: 0,
-        disk_bytes: 0,
-    };
-    let mut used: usize = 0;
-    let walker = walkdir_files(root);
-    for (rel, path) in walker {
+    let mut stats = LoadStats::default();
+    for (rel, path) in walkdir_files(root) {
         let ctype = content_type(&rel);
         let lower = rel.to_ascii_lowercase();
         let base = if lower.ends_with(".html") || lower.ends_with(".htm") {
@@ -760,79 +697,67 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
         } else {
             base.clone()
         };
-        let meta_len = path.metadata().ok().map(|m| m.len());
-        let too_big = meta_len.is_some_and(|n| n > max_in_memory as u64);
-        let remaining = cache_memory.saturating_sub(used);
-        let over_budget = meta_len.is_some_and(|n| n > remaining as u64);
-        let (body, disk_path, size, etag_hash, gz, br) =
-            if too_big || over_budget || meta_len.is_none() {
+        // Small files go in memory while the cache has room. The rest stay on disk.
+        let used = stats.cached_bytes;
+        let fits =
+            |n: u64| n <= max_in_memory as u64 && n <= (cache_memory.saturating_sub(used)) as u64;
+        let in_memory = match path.metadata() {
+            Ok(meta) if fits(meta.len()) => std::fs::read(&path)
+                .ok()
+                .filter(|buf| fits(buf.len() as u64))
+                .map(Bytes::from),
+            _ => None,
+        };
+        let (body, disk_path, size, etag_hash, gz, br) = match in_memory {
+            Some(body) => {
+                let (gz, br) = compressed_copies(&body, &ctype, used, cache_memory);
+                let copies = gz.as_ref().map_or(0, Bytes::len) + br.as_ref().map_or(0, Bytes::len);
+                stats.cached_files += 1;
+                stats.cached_bytes += body.len() + copies;
+                let (size, hash) = (body.len(), fnv1a(&body));
+                (body, None, size, hash, gz, br)
+            }
+            None => {
                 let Ok((hash, size)) = hash_file(&path) else {
                     continue;
                 };
-                (Bytes::new(), Some(path.clone()), size, hash, None, None)
-            } else {
-                let Ok(buf) = std::fs::read(&path) else {
-                    continue;
-                };
-                if used.saturating_add(buf.len()) > cache_memory {
-                    let hash = fnv1a(&buf);
-                    let size = buf.len();
-                    (Bytes::new(), Some(path.clone()), size, hash, None, None)
-                } else {
-                    let hash = fnv1a(&buf);
-                    let size = buf.len();
-                    let body = Bytes::from(buf);
-                    let (gz, br) = compressed_copies(&body, &ctype, used, cache_memory);
-                    (body, None, size, hash, gz, br)
-                }
-            };
-        if disk_path.is_some() {
-            stats.disk_files += 1;
-            stats.disk_bytes = stats.disk_bytes.saturating_add(size);
-        } else {
-            let gz_len = gz.as_ref().map_or(0, Bytes::len);
-            let br_len = br.as_ref().map_or(0, Bytes::len);
-            used = used
-                .saturating_add(size)
-                .saturating_add(gz_len)
-                .saturating_add(br_len);
-            stats.cached_files += 1;
-            stats.cached_bytes = used;
-        }
+                stats.disk_files += 1;
+                stats.disk_bytes += size;
+                (Bytes::new(), Some(path), size, hash, None, None)
+            }
+        };
         let etag = format!("\"{:016x}\"", etag_hash);
-        let ranges = gz.is_none() && br.is_none();
         let mut nm = Vec::with_capacity(256);
-        status_line(&mut nm, StatusCode::NOT_MODIFIED);
+        status_line(&mut nm, NOT_MODIFIED);
         push_header(&mut nm, "etag", &etag);
         push_header(&mut nm, "cache-control", &cc);
         if mode().compression {
             push_header(&mut nm, "vary", "Accept-Encoding");
         }
         nm.extend_from_slice(b"date: ");
-        let mut f = File {
+        let f = File {
             ctype,
             cc,
             etag,
             body,
             disk_path,
             size,
-            pick: ArcSwap::from_pointee(placeholder()),
-            ranges,
+            pick: Default::default(),
+            ranges: gz.is_none() && br.is_none(),
             not_modified: Bytes::from(nm),
             is_404_page: false,
         };
-        f.pick = ArcSwap::from_pointee(pick_table(&f, gz, br));
-        files.insert(rel, Arc::new(f));
+        files.insert(rel, finished(f, gz, br));
     }
     if let Some(f) = files.get("404.html") {
-        let mut page = File {
+        let page = File {
             ctype: f.ctype.clone(),
             cc: f.cc.clone(),
             etag: f.etag.clone(),
             body: f.body.clone(),
             disk_path: f.disk_path.clone(),
             size: f.size,
-            pick: ArcSwap::from_pointee(placeholder()),
+            pick: Default::default(),
             ranges: f.ranges,
             not_modified: f.not_modified.clone(),
             is_404_page: true,
@@ -840,8 +765,7 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
         let cur = f.pick.load();
         let gz = cur[ACCEPT_GZIP].enc.map(|_| cur[ACCEPT_GZIP].body.clone());
         let br = cur[ACCEPT_BR].enc.map(|_| cur[ACCEPT_BR].body.clone());
-        page.pick = ArcSwap::from_pointee(pick_table(&page, gz, br));
-        files.insert(NOT_FOUND_KEY.to_owned(), Arc::new(page));
+        files.insert(NOT_FOUND_KEY.to_owned(), finished(page, gz, br));
     }
     let folders: Vec<(String, Arc<File>)> = files
         .iter()
@@ -957,6 +881,7 @@ fn push_date_end(out: &mut Vec<u8>) {
     out.extend_from_slice(b"\r\n\r\n");
 }
 
+#[derive(Default)]
 struct Reply {
     keep_alive: bool,
     big_body: Option<Bytes>,
@@ -1076,8 +1001,8 @@ fn accept_mask_of(ae: &str) -> usize {
     }
 }
 
-fn dynamic(out: &mut Vec<u8>, code: StatusCode, headers: &[(&str, &str)], body: &[u8], head: bool) {
-    status_line(out, code);
+fn dynamic(out: &mut Vec<u8>, status: &str, headers: &[(&str, &str)], body: &[u8], head: bool) {
+    status_line(out, status);
     push_header(out, "content-length", &body.len().to_string());
     for (n, v) in headers {
         push_header(out, n, v);
@@ -1089,8 +1014,8 @@ fn dynamic(out: &mut Vec<u8>, code: StatusCode, headers: &[(&str, &str)], body: 
     }
 }
 
-fn bare_error(out: &mut Vec<u8>, code: StatusCode) {
-    status_line(out, code);
+fn bare_error(out: &mut Vec<u8>, status: &str) {
+    status_line(out, status);
     out.extend_from_slice(b"content-length: 0\r\nconnection: close\r\ndate: ");
     push_date_end(out);
 }
@@ -1125,19 +1050,14 @@ fn finalize(out: &mut Vec<u8>, start: usize, http11: bool, keep_alive: bool) {
     out.splice(at..at, header.iter().copied());
 }
 
-fn plain(out: &mut Vec<u8>, code: StatusCode, cc: &str, extra: &[(&str, &str)], head: bool) {
+/// A short text answer whose body is the status text, such as "Not Found".
+fn plain(out: &mut Vec<u8>, status: &str, cc: &str, extra: &[(&str, &str)], head: bool) {
     let mut h = vec![
         ("content-type", "text/plain; charset=utf-8"),
         ("cache-control", cc),
     ];
     h.extend_from_slice(extra);
-    dynamic(
-        out,
-        code,
-        &h,
-        code.canonical_reason().unwrap_or("").as_bytes(),
-        head,
-    );
+    dynamic(out, status, &h, &status.as_bytes()[4..], head);
 }
 
 fn send_variant(out: &mut Vec<u8>, v: &Variant, head: bool) -> Option<Bytes> {
@@ -1160,7 +1080,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
     };
 
     if q.bad {
-        bare_error(out, StatusCode::BAD_REQUEST);
+        bare_error(out, BAD_REQUEST);
         return done(false);
     }
     if q.method != "GET" && !head {
@@ -1173,7 +1093,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
         if OTHER.contains(&q.method) {
             plain(
                 out,
-                StatusCode::METHOD_NOT_ALLOWED,
+                METHOD_NOT_ALLOWED,
                 &mode().error_cc,
                 &[("allow", "GET, HEAD")],
                 false,
@@ -1181,7 +1101,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
         } else {
             dynamic(
                 out,
-                StatusCode::NOT_IMPLEMENTED,
+                NOT_IMPLEMENTED,
                 &[("content-type", "text/plain; charset=utf-8")],
                 b"Not Implemented",
                 false,
@@ -1199,62 +1119,40 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
         _ => raw_target,
     };
     if q.has_body || !target.starts_with('/') {
-        bare_error(out, StatusCode::BAD_REQUEST);
+        bare_error(out, BAD_REQUEST);
         return done(false);
     }
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let p = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
 
-    if let Some(dir) = p.strip_suffix("index.html").filter(|d| d.ends_with('/')) {
-        let loc = redirect_target(dir) + &query_suffix(query);
+    let redirect = |out: &mut Vec<u8>, location: String| {
+        let location = location + &query_suffix(query);
         plain(
             out,
-            StatusCode::MOVED_PERMANENTLY,
+            MOVED_PERMANENTLY,
             &mode().redirect_cc,
-            &[("location", loc.as_str())],
+            &[("location", location.as_str())],
             head,
         );
-        return done(keep);
+        done(keep)
+    };
+    if let Some(dir) = p.strip_suffix("index.html").filter(|d| d.ends_with('/')) {
+        return redirect(out, redirect_target(dir));
     }
 
     let key = p.strip_prefix('/').unwrap_or(&p);
     let Some(f) = files.get(key) else {
         if key.eq_ignore_ascii_case("favicon.ico") && files.contains_key("favicon.png") {
-            let loc = "/favicon.png".to_owned() + &query_suffix(query);
-            plain(
-                out,
-                StatusCode::MOVED_PERMANENTLY,
-                &mode().redirect_cc,
-                &[("location", loc.as_str())],
-                head,
-            );
-            return done(keep);
+            return redirect(out, "/favicon.png".to_owned());
         }
         if !p.ends_with('/') && files.contains_key(&format!("{key}/")) {
-            let loc = redirect_target(&format!("{p}/")) + &query_suffix(query);
-            plain(
-                out,
-                StatusCode::MOVED_PERMANENTLY,
-                &mode().redirect_cc,
-                &[("location", loc.as_str())],
-                head,
-            );
-            return done(keep);
+            return redirect(out, redirect_target(&format!("{p}/")));
         }
         return match files.get(NOT_FOUND_KEY) {
-            Some(page) if page.disk_path.is_some() => send_disk_file(out, page, q, head, keep),
-            Some(page) => {
-                let t = page.pick.load();
-                let big = send_variant(out, &t[accept_mask(q.accept_encoding)], head);
-                Reply {
-                    keep_alive: keep,
-                    big_body: big,
-                    disk: None,
-                }
-            }
+            Some(page) => send_file(out, page, q, head, keep),
             None => {
-                plain(out, StatusCode::NOT_FOUND, &mode().error_cc, &[], head);
+                plain(out, NOT_FOUND, &mode().error_cc, &[], head);
                 done(keep)
             }
         };
@@ -1268,117 +1166,71 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
         push_date_end(out);
         return done(keep);
     }
-
-    if f.disk_path.is_some() {
-        return send_disk_file(out, f, q, head, keep);
-    }
-
-    let t = f.pick.load();
-    let v = &t[accept_mask(q.accept_encoding)];
-
-    if let Some(range) = q.range.filter(|_| f.ranges && !head) {
-        let current = q
-            .if_range
-            .is_none_or(|ir| ir.is_empty() || (mode().etags && ir == f.etag.as_bytes()));
-        if let (true, Ok(range)) = (current, std::str::from_utf8(range)) {
-            let len = v.body.len();
-            match parse_range(range, len) {
-                ByteRange::Part(start, end) => {
-                    let cr = format!("bytes {start}-{end}/{len}");
-                    let part = v.body.slice(start..=end);
-                    status_line(out, StatusCode::PARTIAL_CONTENT);
-                    push_header(out, "content-length", &part.len().to_string());
-                    file_headers(out, f, v.enc, Some(&cr));
-                    out.extend_from_slice(b"date: ");
-                    push_date_end(out);
-                    return Reply {
-                        keep_alive: keep,
-                        big_body: Some(part),
-                        disk: None,
-                    };
-                }
-                ByteRange::Unsatisfiable => {
-                    let cr = format!("bytes */{len}");
-                    plain(
-                        out,
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        &mode().error_cc,
-                        &[("accept-ranges", "bytes"), ("content-range", cr.as_str())],
-                        false,
-                    );
-                    return done(keep);
-                }
-                ByteRange::Ignore => {}
-            }
-        }
-    }
-
-    let big = send_variant(out, v, head);
-    Reply {
-        keep_alive: keep,
-        big_body: big,
-        disk: None,
-    }
+    send_file(out, f, q, head, keep)
 }
 
-fn send_disk_file(out: &mut Vec<u8>, f: &File, q: &Req, head: bool, keep: bool) -> Reply {
-    let path = f.disk_path.as_ref().expect("disk file").clone();
-    let mut start = 0u64;
-    let mut len = f.size as u64;
-    let mut code = if f.is_404_page {
-        StatusCode::NOT_FOUND
-    } else {
-        StatusCode::OK
+/// Sends a file from memory or disk, whole or the part a Range header asks for.
+fn send_file(out: &mut Vec<u8>, f: &File, q: &Req, head: bool, keep: bool) -> Reply {
+    let table = f.pick.load();
+    let v = &table[accept_mask(q.accept_encoding)];
+    let mut reply = Reply {
+        keep_alive: keep,
+        ..Reply::default()
     };
-    let mut cr: Option<String> = None;
-    if let Some(range) = q.range.filter(|_| f.ranges && !head) {
-        let current = q
-            .if_range
-            .is_none_or(|ir| ir.is_empty() || (mode().etags && ir == f.etag.as_bytes()));
-        if let (true, Ok(range)) = (current, std::str::from_utf8(range)) {
-            match parse_range(range, f.size) {
-                ByteRange::Part(s, e) => {
-                    cr = Some(format!("bytes {s}-{e}/{}", f.size));
-                    start = s as u64;
-                    len = (e - s + 1) as u64;
-                    code = StatusCode::PARTIAL_CONTENT;
-                }
-                ByteRange::Unsatisfiable => {
-                    let cr = format!("bytes */{}", f.size);
-                    plain(
-                        out,
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        &mode().error_cc,
-                        &[("accept-ranges", "bytes"), ("content-range", cr.as_str())],
-                        false,
-                    );
-                    return Reply {
-                        keep_alive: keep,
-                        big_body: None,
-                        disk: None,
-                    };
-                }
-                ByteRange::Ignore => {}
-            }
+    let size = if f.disk_path.is_some() {
+        f.size
+    } else {
+        v.body.len()
+    };
+    let current = q
+        .if_range
+        .is_none_or(|ir| ir.is_empty() || (mode().etags && ir == f.etag.as_bytes()));
+    let range = q
+        .range
+        .filter(|_| f.ranges && current && !head && !f.is_404_page)
+        .and_then(|r| std::str::from_utf8(r).ok())
+        .map_or(ByteRange::Ignore, |r| parse_range(r, size));
+    let (start, end, status, content_range) = match range {
+        ByteRange::Ignore if f.disk_path.is_none() => {
+            // The usual case: the whole file from memory, headers already built.
+            reply.big_body = send_variant(out, v, head);
+            return reply;
         }
-    }
-    status_line(out, code);
-    push_header(out, "content-length", &len.to_string());
-    file_headers(out, f, None, cr.as_deref());
+        ByteRange::Ignore if f.is_404_page => (0, size, NOT_FOUND, None),
+        ByteRange::Ignore => (0, size, OK, None),
+        ByteRange::Part(start, end) => (
+            start,
+            end + 1,
+            PARTIAL_CONTENT,
+            Some(format!("bytes {start}-{end}/{size}")),
+        ),
+        ByteRange::Unsatisfiable => {
+            let content_range = format!("bytes */{size}");
+            plain(
+                out,
+                RANGE_NOT_SATISFIABLE,
+                &mode().error_cc,
+                &[
+                    ("accept-ranges", "bytes"),
+                    ("content-range", &content_range),
+                ],
+                false,
+            );
+            return reply;
+        }
+    };
+    status_line(out, status);
+    push_header(out, "content-length", &(end - start).to_string());
+    file_headers(out, f, v.enc, content_range.as_deref());
     out.extend_from_slice(b"date: ");
     push_date_end(out);
-    if head || len == 0 {
-        return Reply {
-            keep_alive: keep,
-            big_body: None,
-            disk: None,
-        };
+    if !head && end > start {
+        match &f.disk_path {
+            Some(path) => reply.disk = Some((path.clone(), start as u64, (end - start) as u64)),
+            None => reply.big_body = Some(v.body.slice(start..end)),
+        }
     }
-    Reply {
-        keep_alive: keep,
-        big_body: None,
-        disk: Some((path, start, len)),
-    }
+    reply
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -1510,7 +1362,7 @@ async fn connection(
             let mut r = httparse::Request::new(&mut []);
             let (consumed, reply) = match r.parse_with_uninit_headers(&buf[pos..], &mut hs) {
                 Ok(httparse::Status::Complete(n)) if n > MAX_HEAD => {
-                    bare_error(&mut out, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+                    bare_error(&mut out, REQUEST_HEADER_FIELDS_TOO_LARGE);
                     let _ = flush(&mut s, &mut out, &[]).await;
                     return;
                 }
@@ -1528,9 +1380,9 @@ async fn connection(
                 Ok(httparse::Status::Partial) => break,
                 Err(e) => {
                     let code = if matches!(e, httparse::Error::TooManyHeaders) {
-                        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+                        REQUEST_HEADER_FIELDS_TOO_LARGE
                     } else {
-                        StatusCode::BAD_REQUEST
+                        BAD_REQUEST
                     };
                     bare_error(&mut out, code);
                     let _ = flush(&mut s, &mut out, &[]).await;
@@ -1568,7 +1420,7 @@ async fn connection(
             return;
         }
         if buf.len() >= MAX_HEAD {
-            bare_error(&mut out, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+            bare_error(&mut out, REQUEST_HEADER_FIELDS_TOO_LARGE);
             let _ = flush(&mut s, &mut out, &[]).await;
             return;
         }
@@ -1608,7 +1460,7 @@ async fn connection(
             buf.capacity().saturating_sub(2 * CONN_BUF_KEEP)
         };
         if !charge.set(want) {
-            bare_error(&mut out, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+            bare_error(&mut out, REQUEST_HEADER_FIELDS_TOO_LARGE);
             let _ = flush(&mut s, &mut out, &[]).await;
             return;
         }
@@ -1795,22 +1647,11 @@ fn main() {
     let cache_memory = env_bytes("CACHE_MEMORY", usable / 4);
     raise_nofile();
 
-    let host = std::env::var("HOST")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| {
-            if std::net::TcpListener::bind(("::", 0)).is_ok() {
-                "::".to_owned()
-            } else {
-                "0.0.0.0".to_owned()
-            }
-        });
-    let addr: SocketAddr = match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => SocketAddr::new(ip, port),
-        Err(_) => {
-            eprintln!("bad HOST: {host}");
-            std::process::exit(1);
-        }
+    // IPv4 and IPv6 together, or IPv4 alone where IPv6 is off.
+    let addr: SocketAddr = if std::net::TcpListener::bind(("::", 0)).is_ok() {
+        (std::net::Ipv6Addr::UNSPECIFIED, port).into()
+    } else {
+        (std::net::Ipv4Addr::UNSPECIFIED, port).into()
     };
     let n = worker_count();
 
@@ -1832,12 +1673,8 @@ fn main() {
         std::process::exit(1);
     }
     println!(
-        "loaded {total} files from {root} (cache budget {}): {} cached ({}), {} served from disk ({})",
-        fmt_bytes(cache_memory as u64),
-        stats.cached_files,
-        fmt_bytes(stats.cached_bytes as u64),
-        stats.disk_files,
-        fmt_bytes(stats.disk_bytes as u64),
+        "loaded {total} files from {root} (cache budget {cache_memory} bytes): {} cached ({} bytes), {} served from disk ({} bytes)",
+        stats.cached_files, stats.cached_bytes, stats.disk_files, stats.disk_bytes,
     );
     println!(
         "max in-memory file: {max_in_memory} bytes, max connections: {max_connections_label}, header timeout: {}s, keep-alive idle: {}s, write timeout: {}s, max requests per connection: {MAX_KEEPALIVE_REQUESTS}",
@@ -1939,18 +1776,16 @@ fn die_listen(port: u16, e: &io::Error) -> ! {
     std::process::exit(1);
 }
 
+/// Lets the server hold as many connections as the system allows.
 fn raise_nofile() {
     #[cfg(unix)]
-    {
-        match rlimit::increase_nofile_limit(rlimit::INFINITY) {
-            Ok(n) => {
-                if n == rlimit::INFINITY {
-                    println!("open file limit: unlimited");
-                } else {
-                    println!("open file limit: {n}");
-                }
+    unsafe {
+        let mut limit = std::mem::zeroed::<libc::rlimit>();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+            limit.rlim_cur = limit.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                println!("open file limit: {}", limit.rlim_cur);
             }
-            Err(e) => eprintln!("could not raise open file limit: {e}"),
         }
     }
 }
