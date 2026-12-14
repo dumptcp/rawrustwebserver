@@ -1,10 +1,62 @@
-const COMPRESSION: bool = true;
-const ETAGS: bool = true;
-const HTML_CACHE_CONTROL: &str = "public, max-age=60, no-transform";
-const ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable, no-transform";
-const NO_TRANSFORM_ONLY_FOR_PRECOMPRESSED_TYPES: bool = false;
-const REDIRECT_CACHE_CONTROL: &str = "public, max-age=31536000, immutable, no-transform";
-const ERROR_CACHE_CONTROL: &str = "no-store";
+// How long browsers and Cloudflare may keep a page.
+const FIVE_MINUTES: &str = "public, max-age=300, stale-while-revalidate=60, stale-if-error=86400";
+const ONE_MINUTE: &str = "public, max-age=60";
+const EVERY_VISIT: &str = "no-cache, must-revalidate";
+const NEVER: &str = "no-store, no-cache, must-revalidate, max-age=0";
+const ONE_YEAR: &str = "public, max-age=31536000, immutable";
+
+// The 8 versions MODE can pick: how long pages are kept, and whether the
+// server compresses text files itself.
+const MODES: [(&str, &str, bool); 8] = [
+    ("cache-all", FIVE_MINUTES, true),
+    ("cache-1-minute", ONE_MINUTE, true),
+    ("cache-assets-only", EVERY_VISIT, true),
+    ("no-cache+compression", NEVER, true),
+    ("cache-all-no-compression", FIVE_MINUTES, false),
+    ("cache-1-minute-no-compression", ONE_MINUTE, false),
+    ("cache-assets-only-no-compression", EVERY_VISIT, false),
+    ("no-cache", NEVER, false),
+];
+
+struct Mode {
+    compression: bool,
+    etags: bool,
+    page_cc: String,
+    asset_cc: String,
+    redirect_cc: String,
+    error_cc: String,
+}
+
+impl Mode {
+    fn named(name: &str) -> Option<Mode> {
+        let &(_, pages, compression) = MODES.iter().find(|m| m.0 == name)?;
+        let (kept, errors) = if pages == NEVER {
+            (NEVER, NEVER)
+        } else {
+            (ONE_YEAR, "no-store")
+        };
+        // Cloudflare must pass the server's own Brotli and gzip on unchanged.
+        let suffix = if compression { ", no-transform" } else { "" };
+        Some(Mode {
+            compression,
+            etags: pages != NEVER,
+            page_cc: format!("{pages}{suffix}"),
+            asset_cc: format!("{kept}{suffix}"),
+            redirect_cc: format!("{kept}{suffix}"),
+            error_cc: if pages == NEVER {
+                format!("{errors}{suffix}")
+            } else {
+                errors.to_owned()
+            },
+        })
+    }
+}
+
+static MODE: OnceLock<Mode> = OnceLock::new();
+
+fn mode() -> &'static Mode {
+    MODE.get().expect("MODE is set before the server starts")
+}
 
 use std::{
     cell::RefCell,
@@ -17,7 +69,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -55,158 +107,61 @@ static PEAK_SINCE_TRIM: AtomicUsize = AtomicUsize::new(0);
 static HEAD_BYTES: AtomicUsize = AtomicUsize::new(0);
 static HEAD_BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+/// The machine's RAM, or a smaller container or service limit. 1 GiB when
+/// neither is known (on systems other than Linux).
 fn usable_memory() -> usize {
-    mem_total().unwrap_or(1 << 30).min(cgroup_memory_limit())
-}
-
-fn mem_total() -> Option<usize> {
-    platform_mem_total()
-}
-
-#[cfg(target_os = "linux")]
-fn platform_mem_total() -> Option<usize> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
-    let kb: usize = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb.saturating_mul(1024))
-}
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd"
-))]
-fn platform_mem_total() -> Option<usize> {
-    sysctl_usize("hw.memsize").or_else(|| sysctl_usize("hw.physmem"))
-}
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd"
-))]
-fn sysctl_usize(name: &str) -> Option<usize> {
-    let name = std::ffi::CString::new(name).ok()?;
-    let mut mem: u64 = 0;
-    let mut len = std::mem::size_of::<u64>();
-    let rc = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            &mut mem as *mut u64 as *mut libc::c_void,
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || mem == 0 {
-        return None;
-    }
-    Some(usize::try_from(mem).unwrap_or(usize::MAX))
-}
-
-#[cfg(windows)]
-fn platform_mem_total() -> Option<usize> {
-    #[repr(C)]
-    struct MemoryStatusEx {
-        length: u32,
-        memory_load: u32,
-        total_phys: u64,
-        avail_phys: u64,
-        total_page_file: u64,
-        avail_page_file: u64,
-        total_virtual: u64,
-        avail_virtual: u64,
-        avail_extended_virtual: u64,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalMemoryStatusEx(lpbuffer: *mut MemoryStatusEx) -> i32;
-    }
-    unsafe {
-        let mut status = std::mem::zeroed::<MemoryStatusEx>();
-        status.length = std::mem::size_of::<MemoryStatusEx>() as u32;
-        if GlobalMemoryStatusEx(&mut status) == 0 || status.total_phys == 0 {
-            return None;
-        }
-        Some(usize::try_from(status.total_phys).unwrap_or(usize::MAX))
+    match (physical_memory(), cgroup_memory_limit()) {
+        (0, 0) => 1 << 30,
+        (total, 0) => total,
+        (0, limit) => limit,
+        (total, limit) => total.min(limit),
     }
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "windows"
-)))]
-fn platform_mem_total() -> Option<usize> {
-    None
+/// RAM as Linux reports it, or 0 on other systems.
+fn physical_memory() -> usize {
+    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    text.lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<usize>().ok())
+        .map_or(0, |kb| kb.saturating_mul(1024))
 }
 
+/// The smallest memory limit on this process's cgroup or its parents, or 0
+/// when there is none. "0::/path" is cgroup v2 and "4:memory:/path" the older v1.
 fn cgroup_memory_limit() -> usize {
-    self_cgroup_memory_limit()
-        .or_else(|| memory_max_file(Path::new("/sys/fs/cgroup/memory.max")))
-        .or_else(cgroup_v1_memory_limit)
-        .unwrap_or(usize::MAX)
-}
-
-fn self_cgroup_memory_limit() -> Option<usize> {
-    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let rel = text.lines().find_map(|line| line.strip_prefix("0::"))?;
-    let mut dir = PathBuf::from("/sys/fs/cgroup");
-    for part in rel.split('/').filter(|part| !part.is_empty()) {
-        if part == "." || part == ".." {
-            return None;
+    let text = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let mut limit = 0;
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (root, file) = if id == "0" {
+            ("/sys/fs/cgroup", "memory.max")
+        } else if controllers.split(',').any(|c| c == "memory") {
+            ("/sys/fs/cgroup/memory", "memory.limit_in_bytes")
+        } else {
+            continue;
+        };
+        let mut dir = PathBuf::from(root);
+        dir.extend(path.split('/').filter(|part| !part.is_empty()));
+        loop {
+            let n = std::fs::read_to_string(dir.join(file))
+                .ok()
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0 && n < 1 << 62)
+                .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            if n > 0 && (limit == 0 || n < limit) {
+                limit = n;
+            }
+            if dir == Path::new(root) || !dir.pop() {
+                break;
+            }
         }
-        dir.push(part);
     }
-    let root = Path::new("/sys/fs/cgroup");
-    let mut best = usize::MAX;
-    let mut saw = false;
-    loop {
-        if let Some(limit) = memory_max_file(&dir.join("memory.max")) {
-            saw = true;
-            best = best.min(limit);
-        }
-        if dir.as_path() == root {
-            break;
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    saw.then_some(best)
-}
-
-fn memory_max_file(path: &Path) -> Option<usize> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let text = text.trim();
-    if text == "max" {
-        Some(usize::MAX)
-    } else {
-        let n: u64 = text.parse().ok()?;
-        Some(finite_cgroup_limit(n).unwrap_or(usize::MAX))
-    }
-}
-
-fn cgroup_v1_memory_limit() -> Option<usize> {
-    let text = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes").ok()?;
-    let n: u64 = text.trim().parse().ok()?;
-    finite_cgroup_limit(n)
-}
-
-fn finite_cgroup_limit(n: u64) -> Option<usize> {
-    if n >= 1 << 62 {
-        None
-    } else {
-        Some(usize::try_from(n).unwrap_or(usize::MAX))
-    }
+    limit
 }
 
 struct HeadCharge(usize);
@@ -461,7 +416,7 @@ fn compressed_copies(
     used: usize,
     cache_memory: usize,
 ) -> (Option<Bytes>, Option<Bytes>) {
-    if !COMPRESSION || !compressible(ctype) {
+    if !mode().compression || !compressible(ctype) {
         return (None, None);
     }
     let br = smaller(brotli_of(body, BROTLI_FAST, BROTLI_MAX_WINDOW), body.len())
@@ -568,37 +523,16 @@ fn env_str(key: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_owned())
 }
 
-fn env_usize(key: &str, fallback: usize) -> usize {
+fn env_num<T: std::str::FromStr>(key: &str, fallback: T) -> T
+where
+    T::Err: std::fmt::Display,
+{
     match std::env::var(key) {
         Ok(v) if !v.is_empty() => v.parse().unwrap_or_else(|e| {
             eprintln!("bad {key}: {e}");
             std::process::exit(1);
         }),
         _ => fallback,
-    }
-}
-
-fn env_max_connections() -> Option<usize> {
-    match std::env::var("MAX_CONNECTIONS") {
-        Ok(v) if !v.is_empty() => {
-            let n: usize = v.parse().unwrap_or_else(|e| {
-                eprintln!("bad MAX_CONNECTIONS: {e}");
-                std::process::exit(1);
-            });
-            if n == 0 {
-                None
-            } else {
-                Some(n)
-            }
-        }
-        _ => None,
-    }
-}
-
-fn max_connections_label(max: Option<usize>) -> String {
-    match max {
-        Some(n) => n.to_string(),
-        None => "unlimited".to_owned(),
     }
 }
 
@@ -729,8 +663,8 @@ fn status_line(h: &mut Vec<u8>, code: StatusCode) {
 
 fn file_headers(h: &mut Vec<u8>, f: &File, enc: Option<&str>, content_range: Option<&str>) {
     if f.is_404_page {
-        push_header(h, "cache-control", ERROR_CACHE_CONTROL);
-        if COMPRESSION {
+        push_header(h, "cache-control", &mode().error_cc);
+        if mode().compression {
             push_header(h, "vary", "Accept-Encoding");
         }
     } else {
@@ -740,11 +674,11 @@ fn file_headers(h: &mut Vec<u8>, f: &File, enc: Option<&str>, content_range: Opt
         if let Some(cr) = content_range {
             push_header(h, "content-range", cr);
         }
-        if ETAGS {
+        if mode().etags {
             push_header(h, "etag", &f.etag);
         }
         push_header(h, "cache-control", &f.cc);
-        if COMPRESSION {
+        if mode().compression {
             push_header(h, "vary", "Accept-Encoding");
         }
     }
@@ -817,14 +751,14 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
         let ctype = content_type(&rel);
         let lower = rel.to_ascii_lowercase();
         let base = if lower.ends_with(".html") || lower.ends_with(".htm") {
-            HTML_CACHE_CONTROL
+            &mode().page_cc
         } else {
-            ASSET_CACHE_CONTROL
+            &mode().asset_cc
         };
-        let cc = if NO_TRANSFORM_ONLY_FOR_PRECOMPRESSED_TYPES && !compressible(&ctype) {
+        let cc = if !mode().compression && !compressible(&ctype) {
             format!("{base}, no-transform")
         } else {
-            base.to_owned()
+            base.clone()
         };
         let meta_len = path.metadata().ok().map(|m| m.len());
         let too_big = meta_len.is_some_and(|n| n > max_in_memory as u64);
@@ -871,7 +805,7 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
         status_line(&mut nm, StatusCode::NOT_MODIFIED);
         push_header(&mut nm, "etag", &etag);
         push_header(&mut nm, "cache-control", &cc);
-        if COMPRESSION {
+        if mode().compression {
             push_header(&mut nm, "vary", "Accept-Encoding");
         }
         nm.extend_from_slice(b"date: ");
@@ -1099,7 +1033,7 @@ fn read_req<'b>(r: &httparse::Request<'_, 'b>) -> Req<'b> {
 }
 
 fn accept_mask(ae: &[u8]) -> usize {
-    if !COMPRESSION {
+    if !mode().compression {
         return ACCEPT_IDENTITY;
     }
     if ae == b"gzip, br" || ae == b"br, gzip" {
@@ -1240,7 +1174,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
             plain(
                 out,
                 StatusCode::METHOD_NOT_ALLOWED,
-                ERROR_CACHE_CONTROL,
+                &mode().error_cc,
                 &[("allow", "GET, HEAD")],
                 false,
             );
@@ -1277,7 +1211,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
         plain(
             out,
             StatusCode::MOVED_PERMANENTLY,
-            REDIRECT_CACHE_CONTROL,
+            &mode().redirect_cc,
             &[("location", loc.as_str())],
             head,
         );
@@ -1291,7 +1225,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
             plain(
                 out,
                 StatusCode::MOVED_PERMANENTLY,
-                REDIRECT_CACHE_CONTROL,
+                &mode().redirect_cc,
                 &[("location", loc.as_str())],
                 head,
             );
@@ -1302,7 +1236,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
             plain(
                 out,
                 StatusCode::MOVED_PERMANENTLY,
-                REDIRECT_CACHE_CONTROL,
+                &mode().redirect_cc,
                 &[("location", loc.as_str())],
                 head,
             );
@@ -1320,13 +1254,13 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
                 }
             }
             None => {
-                plain(out, StatusCode::NOT_FOUND, ERROR_CACHE_CONTROL, &[], head);
+                plain(out, StatusCode::NOT_FOUND, &mode().error_cc, &[], head);
                 done(keep)
             }
         };
     };
 
-    if ETAGS
+    if mode().etags
         && q.if_none_match
             .is_some_and(|inm| contains(inm, f.etag.as_bytes()))
     {
@@ -1345,7 +1279,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
     if let Some(range) = q.range.filter(|_| f.ranges && !head) {
         let current = q
             .if_range
-            .is_none_or(|ir| ir.is_empty() || (ETAGS && ir == f.etag.as_bytes()));
+            .is_none_or(|ir| ir.is_empty() || (mode().etags && ir == f.etag.as_bytes()));
         if let (true, Ok(range)) = (current, std::str::from_utf8(range)) {
             let len = v.body.len();
             match parse_range(range, len) {
@@ -1368,7 +1302,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
                     plain(
                         out,
                         StatusCode::RANGE_NOT_SATISFIABLE,
-                        ERROR_CACHE_CONTROL,
+                        &mode().error_cc,
                         &[("accept-ranges", "bytes"), ("content-range", cr.as_str())],
                         false,
                     );
@@ -1400,7 +1334,7 @@ fn send_disk_file(out: &mut Vec<u8>, f: &File, q: &Req, head: bool, keep: bool) 
     if let Some(range) = q.range.filter(|_| f.ranges && !head) {
         let current = q
             .if_range
-            .is_none_or(|ir| ir.is_empty() || (ETAGS && ir == f.etag.as_bytes()));
+            .is_none_or(|ir| ir.is_empty() || (mode().etags && ir == f.etag.as_bytes()));
         if let (true, Ok(range)) = (current, std::str::from_utf8(range)) {
             match parse_range(range, f.size) {
                 ByteRange::Part(s, e) => {
@@ -1414,7 +1348,7 @@ fn send_disk_file(out: &mut Vec<u8>, f: &File, q: &Req, head: bool, keep: bool) 
                     plain(
                         out,
                         StatusCode::RANGE_NOT_SATISFIABLE,
-                        ERROR_CACHE_CONTROL,
+                        &mode().error_cc,
                         &[("accept-ranges", "bytes"), ("content-range", cr.as_str())],
                         false,
                     );
@@ -1694,10 +1628,10 @@ fn listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
         s.set_only_v6(false)?;
     }
     s.set_reuse_address(true)?;
-    enable_reuse_port(&s)?;
     s.set_tcp_nodelay(true)?;
     #[cfg(target_os = "linux")]
     {
+        s.set_reuse_port(true)?;
         s.set_tcp_user_timeout(Some(WRITE_TIMEOUT))?;
         s.set_tcp_notsent_lowat(NOTSENT_LOWAT)?;
     }
@@ -1740,57 +1674,12 @@ fn reject_overloaded(s: std::net::TcpStream) {
     let _ = std::io::Write::write_all(&mut &s, OVERLOAD_RESPONSE);
 }
 
-fn enable_reuse_port(s: &Socket) -> io::Result<()> {
-    #[cfg(all(
-        unix,
-        not(any(
-            target_os = "solaris",
-            target_os = "illumos",
-            target_os = "cygwin",
-            target_os = "nuttx",
-            target_os = "wasi",
-        ))
-    ))]
-    s.set_reuse_port(true)?;
-    #[cfg(not(all(
-        unix,
-        not(any(
-            target_os = "solaris",
-            target_os = "illumos",
-            target_os = "cygwin",
-            target_os = "nuttx",
-            target_os = "wasi",
-        ))
-    )))]
-    let _ = s;
-    Ok(())
-}
-
+/// One listener and worker per core on Linux, where SO_REUSEPORT spreads new
+/// connections across them. Other systems get one of each.
 fn worker_count() -> usize {
-    #[cfg(all(
-        unix,
-        not(any(
-            target_os = "solaris",
-            target_os = "illumos",
-            target_os = "cygwin",
-            target_os = "nuttx",
-            target_os = "wasi",
-        ))
-    ))]
-    {
+    if cfg!(target_os = "linux") {
         thread::available_parallelism().map_or(1, |n| n.get())
-    }
-    #[cfg(not(all(
-        unix,
-        not(any(
-            target_os = "solaris",
-            target_os = "illumos",
-            target_os = "cygwin",
-            target_os = "nuttx",
-            target_os = "wasi",
-        ))
-    )))]
-    {
+    } else {
         1
     }
 }
@@ -1871,22 +1760,26 @@ fn return_freed_memory_to_the_system() {
 }
 
 fn main() {
-    let root = env_str("ROOT", "/root/www");
-    let port: u16 = env_str("PORT", "80").parse().unwrap_or_else(|e| {
-        eprintln!("bad PORT: {e}");
+    let mode_name = env_str("MODE", "cache-all");
+    let Some(m) = Mode::named(&mode_name) else {
+        let names: Vec<&str> = MODES.iter().map(|m| m.0).collect();
+        eprintln!("bad MODE {mode_name:?}: use one of {}", names.join(", "));
         std::process::exit(1);
-    });
-    KEEP_ALIVE_SECS.store(
-        env_usize("KEEP_ALIVE", 120).max(1) as u64,
-        Ordering::Relaxed,
-    );
-    let max_in_memory = env_usize("MAX_IN_MEMORY", DEFAULT_MAX_IN_MEMORY);
+    };
+    let _ = MODE.set(m);
+    let root = env_str("ROOT", "/root/www");
+    let port: u16 = env_num("PORT", 80);
+    KEEP_ALIVE_SECS.store(env_num("KEEP_ALIVE", 120u64).max(1), Ordering::Relaxed);
+    let max_in_memory = env_num("MAX_IN_MEMORY", DEFAULT_MAX_IN_MEMORY);
     let usable = usable_memory();
-    let max_connections = env_max_connections();
-    let max_connections_label = max_connections_label(max_connections);
-    HEAD_BUDGET.store(env_usize("HEAD_MEMORY", usable / 16), Ordering::Relaxed);
+    let max_connections = match env_num("MAX_CONNECTIONS", 0) {
+        0 => None,
+        n => Some(n),
+    };
+    let max_connections_label = max_connections.map_or("unlimited".to_owned(), |n| n.to_string());
+    HEAD_BUDGET.store(env_num("HEAD_MEMORY", usable / 16), Ordering::Relaxed);
     println!(
-        "usable memory {} MiB, max connections {max_connections_label}, head budget {} MiB",
+        "mode: {mode_name}, usable memory {} MiB, max connections {max_connections_label}, head budget {} MiB",
         usable >> 20,
         HEAD_BUDGET.load(Ordering::Relaxed) >> 20,
     );
@@ -1954,7 +1847,7 @@ fn main() {
     );
     return_large_blocks_when_freed();
     return_freed_memory_to_the_system();
-    if COMPRESSION {
+    if mode().compression {
         thread::spawn(move || {
             recompress(files);
             return_freed_memory_to_the_system();
@@ -1968,12 +1861,6 @@ fn main() {
         use std::os::fd::AsRawFd;
         listeners.iter().map(|l| l.as_raw_fd()).collect()
     };
-    #[cfg(windows)]
-    let listener_socks: Vec<std::os::windows::raw::SOCKET> = {
-        use std::os::windows::io::AsRawSocket;
-        listeners.iter().map(|l| l.as_raw_socket()).collect()
-    };
-    let mut acceptors = Vec::with_capacity(n);
     let threads: Vec<_> = listeners
         .into_iter()
         .map(|std_listener| {
@@ -1986,10 +1873,10 @@ fn main() {
             let worker = rt.handle().clone();
             let conn_stop = stop.clone();
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-            acceptors.push(thread::spawn(move || {
+            thread::spawn(move || {
                 let _ = ready_rx.recv();
                 acceptor(std_listener, worker, files, conn_stop, max_connections)
-            }));
+            });
             thread::spawn(move || {
                 rt.block_on(async move {
                     tokio::task::yield_now().await;
@@ -2016,11 +1903,6 @@ fn main() {
             libc::shutdown(*fd, libc::SHUT_RD);
         }
     }
-    #[cfg(windows)]
-    wake_windows_listeners(&listener_socks);
-    for a in acceptors {
-        let _ = a.join();
-    }
     for stop_tx in &stop_txs {
         let _ = stop_tx.send(true);
     }
@@ -2040,38 +1922,8 @@ fn probe(addr: SocketAddr) -> io::Result<()> {
     Ok(())
 }
 
-fn permission_denied(e: &io::Error) -> bool {
-    if e.kind() == io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        e.raw_os_error() == Some(libc::EACCES)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = e;
-        false
-    }
-}
-
-fn addr_in_use(e: &io::Error) -> bool {
-    if e.kind() == io::ErrorKind::AddrInUse {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        e.raw_os_error() == Some(libc::EADDRINUSE)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = e;
-        false
-    }
-}
-
 fn die_listen(port: u16, e: &io::Error) -> ! {
-    if permission_denied(e) {
+    if e.kind() == io::ErrorKind::PermissionDenied {
         let bin = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "<binary>".to_owned());
@@ -2079,7 +1931,7 @@ fn die_listen(port: u16, e: &io::Error) -> ! {
             "listen on :{port}: permission denied\n\
              run as root, `sudo setcap cap_net_bind_service=+ep {bin}`"
         );
-    } else if addr_in_use(e) {
+    } else if e.kind() == io::ErrorKind::AddrInUse {
         eprintln!("listen on :{port}: port {port} is already in use");
     } else {
         eprintln!("listen on :{port}: {e}");
@@ -2126,19 +1978,6 @@ fn wait_for_shutdown_signal() {
         });
 }
 
-#[cfg(windows)]
-fn wake_windows_listeners(handles: &[std::os::windows::raw::SOCKET]) {
-    #[link(name = "ws2_32")]
-    extern "system" {
-        fn shutdown(s: std::os::windows::raw::SOCKET, how: i32) -> i32;
-    }
-    for sock in handles {
-        unsafe {
-            shutdown(*sock, 0);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2178,6 +2017,94 @@ mod tests {
         out
     }
 
+    fn cache_all() -> &'static Mode {
+        let _ = MODE.set(Mode::named("cache-all").unwrap());
+        mode()
+    }
+
+    #[test]
+    fn modes_match_the_old_folders() {
+        let year = "public, max-age=31536000, immutable";
+        let never = "no-store, no-cache, must-revalidate, max-age=0";
+        let five = "public, max-age=300, stale-while-revalidate=60, stale-if-error=86400";
+        let nt = ", no-transform";
+        let expected = [
+            (
+                "cache-all",
+                true,
+                true,
+                format!("{five}{nt}"),
+                format!("{year}{nt}"),
+                "no-store".to_owned(),
+            ),
+            (
+                "cache-1-minute",
+                true,
+                true,
+                format!("public, max-age=60{nt}"),
+                format!("{year}{nt}"),
+                "no-store".to_owned(),
+            ),
+            (
+                "cache-assets-only",
+                true,
+                true,
+                format!("no-cache, must-revalidate{nt}"),
+                format!("{year}{nt}"),
+                "no-store".to_owned(),
+            ),
+            (
+                "no-cache+compression",
+                true,
+                false,
+                format!("{never}{nt}"),
+                format!("{never}{nt}"),
+                format!("{never}{nt}"),
+            ),
+            (
+                "cache-all-no-compression",
+                false,
+                true,
+                five.to_owned(),
+                year.to_owned(),
+                "no-store".to_owned(),
+            ),
+            (
+                "cache-1-minute-no-compression",
+                false,
+                true,
+                "public, max-age=60".to_owned(),
+                year.to_owned(),
+                "no-store".to_owned(),
+            ),
+            (
+                "cache-assets-only-no-compression",
+                false,
+                true,
+                "no-cache, must-revalidate".to_owned(),
+                year.to_owned(),
+                "no-store".to_owned(),
+            ),
+            (
+                "no-cache",
+                false,
+                false,
+                never.to_owned(),
+                never.to_owned(),
+                never.to_owned(),
+            ),
+        ];
+        for (name, compression, etags, page, asset, error) in expected {
+            let m = Mode::named(name).unwrap();
+            assert_eq!((m.compression, m.etags), (compression, etags), "{name}");
+            assert_eq!(m.page_cc, page, "{name}");
+            assert_eq!(m.asset_cc, asset, "{name}");
+            assert_eq!(m.redirect_cc, asset, "{name}");
+            assert_eq!(m.error_cc, error, "{name}");
+        }
+        assert!(Mode::named("cache-everything").is_none());
+    }
+
     struct Tmp(std::path::PathBuf);
     impl Tmp {
         fn new(label: &str) -> Self {
@@ -2215,18 +2142,15 @@ mod tests {
         assert_eq!(accept_mask_of("gzip;q=0, *"), ACCEPT_BR);
         assert_eq!(accept_mask_of("br;q=0, gzip;q=0, *"), ACCEPT_IDENTITY);
         assert_eq!(accept_mask_of("deflate"), ACCEPT_IDENTITY);
-        if COMPRESSION {
-            assert_eq!(accept_mask(b"gzip, br"), ACCEPT_BR);
-            assert_eq!(accept_mask(b"br, gzip"), ACCEPT_BR);
-            assert_eq!(accept_mask(b"gzip"), ACCEPT_GZIP);
-        } else {
-            assert_eq!(accept_mask(b"gzip, br"), ACCEPT_IDENTITY);
-            assert_eq!(accept_mask(b"gzip"), ACCEPT_IDENTITY);
-        }
+        cache_all();
+        assert_eq!(accept_mask(b"gzip, br"), ACCEPT_BR);
+        assert_eq!(accept_mask(b"br, gzip"), ACCEPT_BR);
+        assert_eq!(accept_mask(b"gzip"), ACCEPT_GZIP);
     }
 
     #[test]
     fn headers_favicon_and_compression() {
+        let m = cache_all();
         let tmp = Tmp::new("site");
         let index = b"<html>hi</html>";
         let js = b"console.log(1)\n";
@@ -2241,7 +2165,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("HTTP/1.1 404 "), "{text}");
         assert!(header(&text, "location").is_none(), "{text}");
-        assert_eq!(header(&text, "cache-control"), Some(ERROR_CACHE_CONTROL));
+        assert_eq!(header(&text, "cache-control"), Some(m.error_cc.as_str()));
         assert!(reply.big_body.is_none());
 
         std::fs::write(tmp.0.join("favicon.png"), b"png-bytes").unwrap();
@@ -2254,7 +2178,7 @@ mod tests {
             assert_eq!(header(&text, "location"), Some("/favicon.png"), "{text}");
             assert_eq!(
                 header(&text, "cache-control"),
-                Some(REDIRECT_CACHE_CONTROL),
+                Some(m.redirect_cc.as_str()),
                 "{text}"
             );
         }
@@ -2287,28 +2211,19 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
         assert_eq!(
             header(&text, "cache-control"),
-            Some(HTML_CACHE_CONTROL),
+            Some(m.page_cc.as_str()),
             "{text}"
         );
         assert!(header(&text, "content-encoding").is_none(), "{text}");
         assert_eq!(reply.big_body.as_deref(), Some(&index[..]));
-        if COMPRESSION {
-            assert_eq!(header(&text, "vary"), Some("Accept-Encoding"), "{text}");
-        } else {
-            assert!(header(&text, "vary").is_none(), "{text}");
-        }
-        if HTML_CACHE_CONTROL.contains("max-age=300") {
-            assert!(!HTML_CACHE_CONTROL.contains("immutable"));
-            assert!(ASSET_CACHE_CONTROL.contains("max-age=31536000"));
-            assert!(ASSET_CACHE_CONTROL.contains("immutable"));
-        }
+        assert_eq!(header(&text, "vary"), Some("Accept-Encoding"), "{text}");
 
         let mut out = Vec::new();
         handle(&files, &req("GET", "/app.js", b"identity"), &mut out);
         let text = String::from_utf8(out).unwrap();
         assert_eq!(
             header(&text, "cache-control"),
-            Some(ASSET_CACHE_CONTROL),
+            Some(m.asset_cc.as_str()),
             "{text}"
         );
 
@@ -2316,40 +2231,34 @@ mod tests {
         let reply = handle(&files, &req("GET", "/big.html", b"gzip"), &mut out);
         let text = String::from_utf8(out).unwrap();
         let body = reply.big_body.expect("body");
-        if COMPRESSION {
-            assert_eq!(header(&text, "content-encoding"), Some("gzip"), "{text}");
-            assert_eq!(header(&text, "vary"), Some("Accept-Encoding"), "{text}");
-            assert!(body.len() < big.len(), "gzip did not shrink");
-            assert_eq!(decode_gzip(&body), big.as_bytes());
-            assert_eq!(
-                header(&text, "cache-control"),
-                Some(HTML_CACHE_CONTROL),
-                "{text}"
-            );
+        assert_eq!(header(&text, "content-encoding"), Some("gzip"), "{text}");
+        assert_eq!(header(&text, "vary"), Some("Accept-Encoding"), "{text}");
+        assert!(body.len() < big.len(), "gzip did not shrink");
+        assert_eq!(decode_gzip(&body), big.as_bytes());
+        assert_eq!(
+            header(&text, "cache-control"),
+            Some(m.page_cc.as_str()),
+            "{text}"
+        );
 
-            let mut out = Vec::new();
-            let reply = handle(&files, &req("GET", "/big.html", b"br, gzip"), &mut out);
-            let text = String::from_utf8(out).unwrap();
-            let body = reply.big_body.expect("body");
-            assert_eq!(header(&text, "content-encoding"), Some("br"), "{text}");
-            assert!(body.len() < big.len(), "brotli did not shrink");
-            assert_eq!(decode_br(&body), big.as_bytes());
+        let mut out = Vec::new();
+        let reply = handle(&files, &req("GET", "/big.html", b"br, gzip"), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        let body = reply.big_body.expect("body");
+        assert_eq!(header(&text, "content-encoding"), Some("br"), "{text}");
+        assert!(body.len() < big.len(), "brotli did not shrink");
+        assert_eq!(decode_br(&body), big.as_bytes());
 
-            let mut out = Vec::new();
-            let reply = handle(&files, &req("GET", "/big.html", b"br;q=0, gzip"), &mut out);
-            let text = String::from_utf8(out).unwrap();
-            assert_eq!(header(&text, "content-encoding"), Some("gzip"), "{text}");
-            assert_eq!(decode_gzip(&reply.big_body.expect("body")), big.as_bytes());
+        let mut out = Vec::new();
+        let reply = handle(&files, &req("GET", "/big.html", b"br;q=0, gzip"), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(header(&text, "content-encoding"), Some("gzip"), "{text}");
+        assert_eq!(decode_gzip(&reply.big_body.expect("body")), big.as_bytes());
 
-            let mut out = Vec::new();
-            let reply = handle(&files, &req("GET", "/big.html", b"identity"), &mut out);
-            let text = String::from_utf8(out).unwrap();
-            assert!(header(&text, "content-encoding").is_none(), "{text}");
-            assert_eq!(reply.big_body.as_deref(), Some(big.as_bytes()));
-        } else {
-            assert!(header(&text, "content-encoding").is_none(), "{text}");
-            assert!(header(&text, "vary").is_none(), "{text}");
-            assert_eq!(&body[..], big.as_bytes());
-        }
+        let mut out = Vec::new();
+        let reply = handle(&files, &req("GET", "/big.html", b"identity"), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(header(&text, "content-encoding").is_none(), "{text}");
+        assert_eq!(reply.big_body.as_deref(), Some(big.as_bytes()));
     }
 }
