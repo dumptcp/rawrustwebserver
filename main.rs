@@ -59,16 +59,17 @@ fn mode() -> &'static Mode {
 }
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     io::Write,
-    io::{self, IoSlice, Read},
+    io::{self, IoSlice},
     mem::MaybeUninit,
     net::SocketAddr,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        Arc, LazyLock, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -79,25 +80,36 @@ use bytes::Bytes;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    io::AsyncReadExt,
+    net::{TcpListener, TcpStream},
     sync::watch,
     time::timeout,
 };
 
-static KEEP_ALIVE_SECS: AtomicU64 = AtomicU64::new(120);
 const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_IN_MEMORY: usize = 2 * 1024 * 1024;
 const MAX_HEAD: usize = 128 * 1024;
 const MAX_HEADERS: usize = 96;
 const CONN_BUF_KEEP: usize = 8 * 1024;
+const SPARE_BUFFERS: usize = 16;
 #[cfg(target_os = "linux")]
 const NOTSENT_LOWAT: u32 = 16 * 1024;
 const FLUSH_AT: usize = 8 * 1024;
 const MAX_KEEPALIVE_REQUESTS: usize = 100_000;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const RETURN_MEMORY_EVERY: usize = 16 * 1024 * 1024;
+
+// Timeouts are counted in ticks of half a second. One thread moves the count,
+// so answering a request never has to read the clock.
+const TICK: Duration = Duration::from_millis(500);
+const HEAD_TICKS: u32 = (REQUEST_HEAD_TIMEOUT.as_millis() / TICK.as_millis()) as u32;
+static TICKS: AtomicU32 = AtomicU32::new(1);
+static KEEP_ALIVE_TICKS: AtomicU32 = AtomicU32::new(240);
+
+fn now_tick() -> u32 {
+    TICKS.load(Ordering::Relaxed)
+}
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -276,22 +288,6 @@ fn fnv1a_acc(mut h: u64, data: &[u8]) -> u64 {
     h
 }
 
-fn hash_file(path: &Path) -> std::io::Result<(u64, usize)> {
-    let mut f = std::fs::File::open(path)?;
-    let mut buf = [0u8; 64 * 1024];
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut size = 0usize;
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        size = size.saturating_add(n);
-        h = fnv1a_acc(h, &buf[..n]);
-    }
-    Ok((h, size))
-}
-
 fn smaller(compressed: Option<Vec<u8>>, than: usize) -> Option<Bytes> {
     compressed
         .filter(|c| !c.is_empty() && c.len() < than)
@@ -408,24 +404,19 @@ fn gzip_of(b: &[u8], level: u32) -> Option<Vec<u8>> {
     w.finish().ok()
 }
 
+/// The gzip and Brotli copies of a file, each kept only if it is smaller than
+/// the file and `reserve` finds room for it in the cache.
 fn compressed_copies(
     body: &[u8],
     ctype: &str,
-    used: usize,
-    cache_memory: usize,
+    reserve: impl Fn(usize) -> bool,
 ) -> (Option<Bytes>, Option<Bytes>) {
     if !mode().compression || !compressible(ctype) {
         return (None, None);
     }
     let br = smaller(brotli_of(body, BROTLI_FAST, BROTLI_MAX_WINDOW), body.len())
-        .filter(|c| used.saturating_add(body.len()).saturating_add(c.len()) <= cache_memory);
-    let br_len = br.as_ref().map_or(0, Bytes::len);
-    let gz = smaller(gzip_of(body, GZIP_FAST), body.len()).filter(|c| {
-        used.saturating_add(body.len())
-            .saturating_add(br_len)
-            .saturating_add(c.len())
-            <= cache_memory
-    });
+        .filter(|c| reserve(c.len()));
+    let gz = smaller(gzip_of(body, GZIP_FAST), body.len()).filter(|c| reserve(c.len()));
     (gz, br)
 }
 
@@ -578,9 +569,18 @@ struct File {
     ranges: bool,
     not_modified: Bytes,
     is_404_page: bool,
+    /// The compressed copies are the strongest ones already.
+    best: AtomicBool,
 }
 
 type Files = HashMap<String, Arc<File>>;
+
+/// The site being served. A reload swaps in a new one while requests go on.
+static SITE: LazyLock<ArcSwap<Files>> = LazyLock::new(Default::default);
+
+/// How many times the site was loaded. Compression that was started for an
+/// older load stops when it sees a newer one.
+static LOADS: AtomicUsize = AtomicUsize::new(0);
 
 fn is_folder_key(key: &str) -> bool {
     key.is_empty() || key.ends_with('/')
@@ -610,6 +610,7 @@ fn status_line(h: &mut Vec<u8>, status: &str) {
     h.extend_from_slice(b"\r\n");
 }
 
+/// The headers that differ from file to file. `file_tail` holds the rest.
 fn file_headers(h: &mut Vec<u8>, f: &File, enc: Option<&str>, content_range: Option<&str>) {
     if f.is_404_page {
         push_header(h, "cache-control", &mode().error_cc);
@@ -631,26 +632,36 @@ fn file_headers(h: &mut Vec<u8>, f: &File, enc: Option<&str>, content_range: Opt
             push_header(h, "vary", "Accept-Encoding");
         }
     }
-    for (n, v) in SECURITY {
-        push_header(h, n, v);
-    }
     push_header(h, "content-type", &f.ctype);
     if let Some(enc) = enc {
         push_header(h, "content-encoding", enc);
     }
 }
 
+/// The headers every file is sent with, up to the date. They are the same for
+/// all files, so one copy is shared and each file keeps only its own headers.
+fn file_tail() -> &'static [u8] {
+    static TAIL: OnceLock<Vec<u8>> = OnceLock::new();
+    TAIL.get_or_init(|| {
+        let mut h = Vec::new();
+        for (n, v) in SECURITY {
+            push_header(&mut h, n, v);
+        }
+        h.extend_from_slice(b"date: ");
+        h
+    })
+}
+
 fn build_variant(f: &File, body: Bytes, enc: Option<&'static str>) -> Variant {
-    let mut h = Vec::with_capacity(1024);
+    let mut h = Vec::with_capacity(256);
     let code = if f.is_404_page { NOT_FOUND } else { OK };
     status_line(&mut h, code);
     push_header(&mut h, "content-length", &body.len().to_string());
     file_headers(&mut h, f, enc, None);
-    h.extend_from_slice(b"date: ");
     Variant {
         body,
         enc,
-        head: Bytes::from(h),
+        head: Bytes::from(h.into_boxed_slice()),
     }
 }
 
@@ -681,73 +692,163 @@ fn finished(mut f: File, gz: Option<Bytes>, br: Option<Bytes>) -> Arc<File> {
     Arc::new(f)
 }
 
-fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadStats) {
-    let mut files = Files::default();
-    let mut stats = LoadStats::default();
-    for (rel, path) in walkdir_files(root) {
-        let ctype = content_type(&rel);
-        let lower = rel.to_ascii_lowercase();
-        let base = if lower.ends_with(".html") || lower.ends_with(".htm") {
-            &mode().page_cc
-        } else {
-            &mode().asset_cc
-        };
-        let cc = if !mode().compression && !compressible(&ctype) {
-            format!("{base}, no-transform")
-        } else {
-            base.clone()
-        };
-        // Small files go in memory while the cache has room. The rest stay on disk.
-        let used = stats.cached_bytes;
-        let fits =
-            |n: u64| n <= max_in_memory as u64 && n <= (cache_memory.saturating_sub(used)) as u64;
-        let in_memory = match path.metadata() {
-            Ok(meta) if fits(meta.len()) => std::fs::read(&path)
-                .ok()
-                .filter(|buf| fits(buf.len() as u64))
-                .map(Bytes::from),
-            _ => None,
-        };
-        let (body, disk_path, size, etag_hash, gz, br) = match in_memory {
-            Some(body) => {
-                let (gz, br) = compressed_copies(&body, &ctype, used, cache_memory);
-                let copies = gz.as_ref().map_or(0, Bytes::len) + br.as_ref().map_or(0, Bytes::len);
-                stats.cached_files += 1;
-                stats.cached_bytes += body.len() + copies;
-                let (size, hash) = (body.len(), fnv1a(&body));
-                (body, None, size, hash, gz, br)
-            }
-            None => {
-                let Ok((hash, size)) = hash_file(&path) else {
-                    continue;
-                };
-                stats.disk_files += 1;
-                stats.disk_bytes += size;
-                (Bytes::new(), Some(path), size, hash, None, None)
-            }
-        };
-        let etag = format!("\"{:016x}\"", etag_hash);
-        let mut nm = Vec::with_capacity(256);
-        status_line(&mut nm, NOT_MODIFIED);
-        push_header(&mut nm, "etag", &etag);
-        push_header(&mut nm, "cache-control", &cc);
-        if mode().compression {
-            push_header(&mut nm, "vary", "Accept-Encoding");
+/// Reads one file into the cache with its compressed copies, or leaves it on
+/// disk when it is too big or the cache is full. None if it cannot be read.
+fn load_file(
+    rel: &str,
+    path: &Path,
+    meta: &std::fs::Metadata,
+    max_in_memory: usize,
+    cache_memory: usize,
+    used: &AtomicUsize,
+    old: Option<&Arc<File>>,
+) -> Option<Arc<File>> {
+    let ctype = content_type(rel);
+    let lower = rel.to_ascii_lowercase();
+    let base = if lower.ends_with(".html") || lower.ends_with(".htm") {
+        &mode().page_cc
+    } else {
+        &mode().asset_cc
+    };
+    let cc = if !mode().compression && !compressible(&ctype) {
+        format!("{base}, no-transform")
+    } else {
+        base.clone()
+    };
+    // Takes room in the cache, which every loading thread shares, and gives
+    // it back if that was more than there is.
+    let reserve = |n: usize| {
+        if n > cache_memory {
+            return false;
         }
-        nm.extend_from_slice(b"date: ");
-        let f = File {
-            ctype,
-            cc,
-            etag,
-            body,
-            disk_path,
-            size,
-            pick: Default::default(),
-            ranges: gz.is_none() && br.is_none(),
-            not_modified: Bytes::from(nm),
-            is_404_page: false,
-        };
-        files.insert(rel, finished(f, gz, br));
+        let fits = used.fetch_add(n, Ordering::Relaxed) <= cache_memory - n;
+        if !fits {
+            used.fetch_sub(n, Ordering::Relaxed);
+        }
+        fits
+    };
+    let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    let mut in_memory = None;
+    if size <= max_in_memory && reserve(size) {
+        match std::fs::read(path) {
+            Ok(body) if body.len() == size => in_memory = Some(Bytes::from(body)),
+            _ => {
+                used.fetch_sub(size, Ordering::Relaxed);
+            }
+        }
+    }
+    let (body, disk_path, etag_hash) = match in_memory {
+        Some(body) => {
+            let hash = fnv1a(&body);
+            (body, None, hash)
+        }
+        None => {
+            std::fs::File::open(path).ok()?;
+            // Its size and time tell when a file on disk changed, without
+            // reading all of it. That keeps startup quick with large videos.
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            let hash = fnv1a_acc(fnv1a(&meta.len().to_le_bytes()), &modified.to_le_bytes());
+            (Bytes::new(), Some(path.to_path_buf()), hash)
+        }
+    };
+    let etag = format!("\"{:016x}\"", etag_hash);
+    // On a reload, a file that did not change keeps everything made for it
+    // before, so only new and changed files are compressed.
+    let same =
+        |old: &&Arc<File>| old.etag == etag && old.disk_path.is_some() == disk_path.is_some();
+    if let Some(old) = old.filter(same) {
+        let table = old.pick.load();
+        let copies =
+            [ACCEPT_GZIP, ACCEPT_BR].map(|i| table[i].enc.map_or(0, |_| table[i].body.len()));
+        if reserve(copies[0] + copies[1]) {
+            return Some(Arc::clone(old));
+        }
+    }
+    let (gz, br) = if disk_path.is_none() {
+        compressed_copies(&body, &ctype, reserve)
+    } else {
+        (None, None)
+    };
+    let mut nm = Vec::with_capacity(256);
+    status_line(&mut nm, NOT_MODIFIED);
+    push_header(&mut nm, "etag", &etag);
+    push_header(&mut nm, "cache-control", &cc);
+    if mode().compression {
+        push_header(&mut nm, "vary", "Accept-Encoding");
+    }
+    nm.extend_from_slice(b"date: ");
+    let f = File {
+        ctype,
+        cc,
+        etag,
+        body,
+        disk_path,
+        size,
+        pick: Default::default(),
+        ranges: gz.is_none() && br.is_none(),
+        not_modified: Bytes::from(nm.into_boxed_slice()),
+        is_404_page: false,
+        best: AtomicBool::new(false),
+    };
+    Some(finished(f, gz, br))
+}
+
+/// Reads the site under `root`. Files that are the same as in `old`, the site
+/// loaded before, are taken from it as they are.
+fn load(root: &Path, max_in_memory: usize, cache_memory: usize, old: &Files) -> (Files, LoadStats) {
+    // Smallest first: when the cache fills up, the big files stay on disk.
+    let mut found: Vec<(String, PathBuf, std::fs::Metadata)> = walkdir_files(root)
+        .into_iter()
+        .filter_map(|(rel, path)| {
+            let meta = path.metadata().ok()?;
+            Some((rel, path, meta))
+        })
+        .collect();
+    found.sort_unstable_by(|a, b| (a.2.len(), &a.0).cmp(&(b.2.len(), &b.0)));
+
+    // Reading and compressing is most of the startup time, so the cores share
+    // it: one thread for each half megabyte, and a small site needs only one.
+    let used = AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
+    let load_some = || {
+        let mut mine = Vec::new();
+        while let Some((rel, path, meta)) = found.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let was = old.get(rel);
+            let f = load_file(rel, path, meta, max_in_memory, cache_memory, &used, was);
+            mine.extend(f.map(|f| (rel.clone(), f)));
+        }
+        mine
+    };
+    let bytes: u64 = found.iter().map(|f| f.2.len()).sum();
+    let threads = thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(1 + (bytes >> 19) as usize);
+    let loaded: Vec<(String, Arc<File>)> = thread::scope(|s| {
+        let helpers: Vec<_> = (1..threads).map(|_| s.spawn(load_some)).collect();
+        let mut all = load_some();
+        for helper in helpers {
+            all.extend(helper.join().unwrap_or_default());
+        }
+        all
+    });
+
+    let mut files = Files::with_capacity(loaded.len() * 2);
+    let mut stats = LoadStats {
+        cached_bytes: used.into_inner(),
+        ..LoadStats::default()
+    };
+    for (rel, f) in loaded {
+        if f.disk_path.is_some() {
+            stats.disk_files += 1;
+            stats.disk_bytes += f.size;
+        } else {
+            stats.cached_files += 1;
+        }
+        files.insert(rel, f);
     }
     if let Some(f) = files.get("404.html") {
         let page = File {
@@ -761,6 +862,7 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize) -> (Files, LoadS
             ranges: f.ranges,
             not_modified: f.not_modified.clone(),
             is_404_page: true,
+            best: AtomicBool::new(f.best.load(Ordering::Relaxed)),
         };
         let cur = f.pick.load();
         let gz = cur[ACCEPT_GZIP].enc.map(|_| cur[ACCEPT_GZIP].body.clone());
@@ -813,10 +915,12 @@ fn walkdir_files(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn recompress(files: &Files) {
+/// Replaces the compressed copies made at startup with the strongest ones.
+/// `load` is the load this was started for: a newer one makes it stop.
+fn recompress(files: &Files, load: usize) {
     let todo: Vec<&File> = files
         .iter()
-        .filter(|(k, f)| !is_folder_key(k) && !f.ranges)
+        .filter(|(k, f)| !is_folder_key(k) && !f.ranges && !f.best.load(Ordering::Relaxed))
         .map(|(_, f)| &**f)
         .collect();
     let next = AtomicUsize::new(0);
@@ -824,8 +928,12 @@ fn recompress(files: &Files) {
     thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
+                run_when_idle();
                 let mut replaced = 0;
                 while let Some(f) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if LOADS.load(Ordering::Relaxed) != load {
+                        return;
+                    }
                     let old = f.pick.load_full();
                     let keep = |new: Option<Vec<u8>>, current: &Variant| {
                         smaller(new, current.body.len())
@@ -845,6 +953,7 @@ fn recompress(files: &Files) {
                         None
                     };
                     f.pick.store(Arc::new(pick_table(f, gz, br)));
+                    f.best.store(true, Ordering::Relaxed);
                     replaced += old[ACCEPT_GZIP]
                         .enc
                         .map_or(0, |_| old[ACCEPT_GZIP].body.len());
@@ -858,26 +967,36 @@ fn recompress(files: &Files) {
             });
         }
     });
-    let reported = todo.iter().filter(|f| !f.is_404_page).count();
+    let reported = todo
+        .iter()
+        .filter(|f| !f.is_404_page && f.best.load(Ordering::Relaxed))
+        .count();
     println!("recompressed {reported} files at the strongest levels");
 }
 
-thread_local! {
-    static DATE: RefCell<(u64, [u8; 29])> = const { RefCell::new((0, [0; 29])) };
+/// Lets the calling thread run only when nothing else wants the CPU, so the
+/// slow compression after startup never takes time from answering requests.
+fn run_when_idle() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let param = std::mem::zeroed::<libc::sched_param>();
+        libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
+    }
 }
 
+thread_local! {
+    static DATE: Cell<(u32, [u8; 29])> = const { Cell::new((0, [0; 29])) };
+}
+
+/// Ends a head with the date. The text is made once per tick, not per request.
 fn push_date_end(out: &mut Vec<u8>) {
-    let now = SystemTime::now();
-    let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    DATE.with(|d| {
-        let mut d = d.borrow_mut();
-        if d.0 != secs {
-            let s = httpdate::fmt_http_date(now);
-            d.1.copy_from_slice(&s.as_bytes()[..29]);
-            d.0 = secs;
-        }
-        out.extend_from_slice(&d.1);
-    });
+    let now = now_tick();
+    let (made_at, mut text) = DATE.get();
+    if made_at != now {
+        text.copy_from_slice(&httpdate::fmt_http_date(SystemTime::now()).as_bytes()[..29]);
+        DATE.set((now, text));
+    }
+    out.extend_from_slice(&text);
     out.extend_from_slice(b"\r\n\r\n");
 }
 
@@ -885,7 +1004,7 @@ fn push_date_end(out: &mut Vec<u8>) {
 struct Reply {
     keep_alive: bool,
     big_body: Option<Bytes>,
-    disk: Option<(PathBuf, u64, u64)>,
+    disk: Option<(Arc<File>, u64, u64)>,
 }
 
 struct Req<'a> {
@@ -1021,7 +1140,8 @@ fn bare_error(out: &mut Vec<u8>, status: &str) {
 }
 
 fn finalize(out: &mut Vec<u8>, start: usize, http11: bool, keep_alive: bool) {
-    if !out[start..].starts_with(b"HTTP/1.1 ") {
+    // The usual case needs no change: HTTP/1.1, and the connection stays open.
+    if (http11 && keep_alive) || !out[start..].starts_with(b"HTTP/1.1 ") {
         return;
     }
     if !http11 {
@@ -1062,6 +1182,7 @@ fn plain(out: &mut Vec<u8>, status: &str, cc: &str, extra: &[(&str, &str)], head
 
 fn send_variant(out: &mut Vec<u8>, v: &Variant, head: bool) -> Option<Bytes> {
     out.extend_from_slice(&v.head);
+    out.extend_from_slice(file_tail());
     push_date_end(out);
     if head || v.body.is_empty() {
         None
@@ -1110,13 +1231,18 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
         return done(keep);
     }
     let raw_target = q.target.split('#').next().unwrap_or("");
-    let target = match raw_target.split_once("://") {
-        Some((scheme, rest))
-            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
-        {
-            rest.find('/').map_or("/", |i| &rest[i..])
+    // Almost every request names a path. "http://host/path" is the rare form.
+    let target = if raw_target.starts_with('/') {
+        raw_target
+    } else {
+        match raw_target.split_once("://") {
+            Some((scheme, rest))
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+            {
+                rest.find('/').map_or("/", |i| &rest[i..])
+            }
+            _ => raw_target,
         }
-        _ => raw_target,
     };
     if q.has_body || !target.starts_with('/') {
         bare_error(out, BAD_REQUEST);
@@ -1170,7 +1296,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
 }
 
 /// Sends a file from memory or disk, whole or the part a Range header asks for.
-fn send_file(out: &mut Vec<u8>, f: &File, q: &Req, head: bool, keep: bool) -> Reply {
+fn send_file(out: &mut Vec<u8>, f: &Arc<File>, q: &Req, head: bool, keep: bool) -> Reply {
     let table = f.pick.load();
     let v = &table[accept_mask(q.accept_encoding)];
     let mut reply = Reply {
@@ -1222,11 +1348,11 @@ fn send_file(out: &mut Vec<u8>, f: &File, q: &Req, head: bool, keep: bool) -> Re
     status_line(out, status);
     push_header(out, "content-length", &(end - start).to_string());
     file_headers(out, f, v.enc, content_range.as_deref());
-    out.extend_from_slice(b"date: ");
+    out.extend_from_slice(file_tail());
     push_date_end(out);
     if !head && end > start {
         match &f.disk_path {
-            Some(path) => reply.disk = Some((path.clone(), start as u64, (end - start) as u64)),
+            Some(_) => reply.disk = Some((Arc::clone(f), start as u64, (end - start) as u64)),
             None => reply.big_body = Some(v.body.slice(start..end)),
         }
     }
@@ -1287,21 +1413,26 @@ async fn stream_disk(s: &mut TcpStream, path: &Path, offset: u64, len: u64) -> b
 
 async fn write_two(s: &mut TcpStream, mut a: &[u8], mut b: &[u8]) -> io::Result<()> {
     while !a.is_empty() || !b.is_empty() {
-        let write = async {
-            if a.is_empty() {
-                s.write(b).await
-            } else if b.is_empty() {
-                s.write(a).await
-            } else {
-                s.write_vectored(&[IoSlice::new(a), IoSlice::new(b)]).await
-            }
+        // The socket nearly always takes the bytes at once. Only a full one is
+        // worth a wait and a timer.
+        let wrote = if a.is_empty() {
+            s.try_write(b)
+        } else if b.is_empty() {
+            s.try_write(a)
+        } else {
+            s.try_write_vectored(&[IoSlice::new(a), IoSlice::new(b)])
         };
-        let n = timeout(WRITE_TIMEOUT, write)
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        if n == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
+        let n = match wrote {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                timeout(WRITE_TIMEOUT, s.writable())
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let k = n.min(a.len());
         a = &a[k..];
         b = &b[n - k..];
@@ -1341,65 +1472,198 @@ fn prepare_read(buf: &mut Vec<u8>) {
     }
 }
 
-async fn connection(
-    mut s: TcpStream,
-    files: &'static Files,
-    mut stop: watch::Receiver<bool>,
-    _counted: Counted,
-) {
+thread_local! {
+    static SPARE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static BUSY: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A connection's buffer. A connection that goes idle hands its buffers back
+/// to its worker thread and the next busy one picks them up, so idle
+/// connections hold no memory and busy ones do not ask the allocator for it.
+#[derive(Default)]
+struct Spare(Vec<u8>);
+
+impl Spare {
+    fn take() -> Self {
+        let buf = SPARE.try_with(|spare| spare.borrow_mut().pop());
+        Spare(buf.ok().flatten().unwrap_or_default())
+    }
+}
+
+impl Drop for Spare {
+    fn drop(&mut self) {
+        if self.0.capacity() == 0 || self.0.capacity() > 2 * CONN_BUF_KEEP {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.0);
+        buf.clear();
+        let _ = SPARE.try_with(|spare| {
+            let mut spare = spare.borrow_mut();
+            if spare.len() < SPARE_BUFFERS {
+                spare.push(buf);
+            }
+        });
+    }
+}
+
+impl Deref for Spare {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl DerefMut for Spare {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+
+/// Marks a connection that is answering requests. Shutdown waits for these
+/// and drops the idle ones.
+struct Busy;
+
+impl Busy {
+    fn start() -> Self {
+        BUSY.set(BUSY.get() + 1);
+        Busy
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let _ = BUSY.try_with(|busy| busy.set(busy.get().saturating_sub(1)));
+    }
+}
+
+enum Parsed {
+    Reply(usize, Reply),
+    Partial,
+    Refused(&'static str),
+}
+
+/// Answers the first request in `buf`, if all of its head has arrived. It is
+/// not part of `connection`, so the table of headers is on the stack only
+/// while a request is read, instead of being kept by every open connection.
+fn answer(buf: &[u8], out: &mut Vec<u8>, last: bool) -> Parsed {
+    let mut hs = [const { MaybeUninit::<httparse::Header>::uninit() }; MAX_HEADERS];
+    let mut r = httparse::Request::new(&mut []);
+    match r.parse_with_uninit_headers(buf, &mut hs) {
+        Ok(httparse::Status::Complete(n)) if n > MAX_HEAD => {
+            Parsed::Refused(REQUEST_HEADER_FIELDS_TOO_LARGE)
+        }
+        Ok(httparse::Status::Complete(n)) => {
+            let q = read_req(&r);
+            let start = out.len();
+            let mut reply = handle(&SITE.load(), &q, out);
+            if last {
+                reply.keep_alive = false;
+            }
+            finalize(out, start, q.http11, reply.keep_alive);
+            Parsed::Reply(n, reply)
+        }
+        Ok(httparse::Status::Partial) => Parsed::Partial,
+        Err(httparse::Error::TooManyHeaders) => Parsed::Refused(REQUEST_HEADER_FIELDS_TOO_LARGE),
+        Err(_) => Parsed::Refused(BAD_REQUEST),
+    }
+}
+
+async fn connection(mut s: TcpStream, _counted: Counted) {
     #[cfg(not(target_os = "linux"))]
     let _ = s.set_nodelay(true);
     let mut charge = HeadCharge(0);
-    let mut buf: Vec<u8> = Vec::with_capacity(CONN_BUF_KEEP);
-    let mut out: Vec<u8> = Vec::with_capacity(CONN_BUF_KEEP);
-    let mut answered = false;
+    let (mut buf, mut out) = (Spare::default(), Spare::default());
     let mut requests: usize = 0;
-    let mut head_started: Option<Instant> = None;
+    let mut head_begun = false;
+    // The connection ends if it is still waiting for bytes at this tick. One
+    // timer backs that up, and it is set again only when it fires or when the
+    // deadline moves closer, so a busy connection never touches it.
+    let mut deadline = now_tick() + HEAD_TICKS;
+    let mut timer_tick = deadline;
+    let timer = tokio::time::sleep(REQUEST_HEAD_TIMEOUT);
+    tokio::pin!(timer);
     loop {
+        if deadline < timer_tick {
+            timer_tick = deadline;
+            let left = deadline.saturating_sub(now_tick());
+            timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + TICK * left);
+        }
+        loop {
+            tokio::select! {
+                biased;
+                ready = std::future::poll_fn(|cx| s.poll_read_ready(cx)) => match ready {
+                    Ok(()) => break,
+                    Err(_) => return,
+                },
+                _ = &mut timer => {
+                    let left = deadline.saturating_sub(now_tick());
+                    if left == 0 {
+                        return;
+                    }
+                    timer_tick = deadline;
+                    timer.as_mut().reset(tokio::time::Instant::now() + TICK * left);
+                }
+            }
+        }
+        if buf.capacity() == 0 {
+            (buf, out) = (Spare::take(), Spare::take());
+        }
+        prepare_read(&mut buf);
+        let want = if buf.is_empty() {
+            0
+        } else {
+            buf.capacity().saturating_sub(2 * CONN_BUF_KEEP)
+        };
+        if !charge.set(want) {
+            bare_error(&mut out, REQUEST_HEADER_FIELDS_TOO_LARGE);
+            let _ = flush(&mut s, &mut out, &[]).await;
+            return;
+        }
+        // Asked once, not awaited: the socket is ready here, except when the
+        // wake-up was a false one. A connection never waits holding buffers.
+        let read = tokio::select! {
+            biased;
+            read = s.read_buf(&mut *buf) => Some(read),
+            _ = std::future::ready(()) => None,
+        };
+        match read {
+            Some(Ok(n)) if n > 0 => {}
+            Some(_) => return,
+            None => {
+                if buf.is_empty() {
+                    (buf, out) = (Spare::default(), Spare::default());
+                }
+                continue;
+            }
+        }
+
+        let _busy = Busy::start();
         let mut pos = 0;
         loop {
-            let mut hs = [const { MaybeUninit::<httparse::Header>::uninit() }; MAX_HEADERS];
-            let mut r = httparse::Request::new(&mut []);
-            let (consumed, reply) = match r.parse_with_uninit_headers(&buf[pos..], &mut hs) {
-                Ok(httparse::Status::Complete(n)) if n > MAX_HEAD => {
-                    bare_error(&mut out, REQUEST_HEADER_FIELDS_TOO_LARGE);
-                    let _ = flush(&mut s, &mut out, &[]).await;
-                    return;
-                }
-                Ok(httparse::Status::Complete(n)) => {
-                    let q = read_req(&r);
-                    let start = out.len();
-                    let mut reply = handle(files, &q, &mut out);
-                    requests += 1;
-                    if requests >= MAX_KEEPALIVE_REQUESTS {
-                        reply.keep_alive = false;
-                    }
-                    finalize(&mut out, start, q.http11, reply.keep_alive);
-                    (n, reply)
-                }
-                Ok(httparse::Status::Partial) => break,
-                Err(e) => {
-                    let code = if matches!(e, httparse::Error::TooManyHeaders) {
-                        REQUEST_HEADER_FIELDS_TOO_LARGE
-                    } else {
-                        BAD_REQUEST
-                    };
-                    bare_error(&mut out, code);
+            let last = requests + 1 >= MAX_KEEPALIVE_REQUESTS;
+            let (consumed, reply) = match answer(&buf[pos..], &mut out, last) {
+                Parsed::Reply(n, reply) => (n, reply),
+                Parsed::Partial => break,
+                Parsed::Refused(status) => {
+                    bare_error(&mut out, status);
                     let _ = flush(&mut s, &mut out, &[]).await;
                     return;
                 }
             };
+            requests += 1;
             pos += consumed;
-            answered = true;
             if let Some(body) = reply.big_body {
                 if !flush(&mut s, &mut out, &body).await {
                     return;
                 }
-            } else if let Some((path, off, len)) = reply.disk {
+            } else if let Some((file, off, len)) = reply.disk {
                 if !flush(&mut s, &mut out, &[]).await {
                     return;
                 }
-                if !stream_disk(&mut s, &path, off, len).await {
+                let Some(path) = &file.disk_path else { return };
+                if !stream_disk(&mut s, path, off, len).await {
                     return;
                 }
             }
@@ -1413,7 +1677,7 @@ async fn connection(
         }
         if pos > 0 {
             buf.drain(..pos);
-            head_started = None;
+            head_begun = false;
         }
         shrink_idle(&mut buf);
         if !out.is_empty() && !flush(&mut s, &mut out, &[]).await {
@@ -1424,52 +1688,20 @@ async fn connection(
             let _ = flush(&mut s, &mut out, &[]).await;
             return;
         }
-        if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        if SHUTTING_DOWN.load(Ordering::Relaxed) {
             return;
         }
-        let wait = if buf.is_empty() {
-            head_started = None;
-            if answered {
-                Duration::from_secs(KEEP_ALIVE_SECS.load(Ordering::Relaxed))
-            } else {
-                REQUEST_HEAD_TIMEOUT
-            }
-        } else {
-            let started = *head_started.get_or_insert_with(Instant::now);
-            match REQUEST_HEAD_TIMEOUT.checked_sub(started.elapsed()) {
-                Some(left) if !left.is_zero() => left,
-                _ => return,
-            }
-        };
         if buf.is_empty() {
-            buf = Vec::new();
-            out = Vec::new();
+            (buf, out) = (Spare::default(), Spare::default());
             let _ = charge.set(0);
-            tokio::select! {
-                r = timeout(wait, s.readable()) => match r {
-                    Ok(Ok(())) => {}
-                    _ => return,
-                },
-                _ = stop.changed() => return,
+            head_begun = false;
+            if requests > 0 {
+                deadline = now_tick() + KEEP_ALIVE_TICKS.load(Ordering::Relaxed);
             }
-        }
-        prepare_read(&mut buf);
-        let want = if buf.is_empty() {
-            0
-        } else {
-            buf.capacity().saturating_sub(2 * CONN_BUF_KEEP)
-        };
-        if !charge.set(want) {
-            bare_error(&mut out, REQUEST_HEADER_FIELDS_TOO_LARGE);
-            let _ = flush(&mut s, &mut out, &[]).await;
-            return;
-        }
-        tokio::select! {
-            r = timeout(wait, s.read_buf(&mut buf)) => match r {
-                Ok(Ok(n)) if n > 0 => {}
-                _ => return,
-            },
-            _ = stop.changed() => return,
+        } else if !head_begun {
+            // The first part of a request has the usual time to become whole.
+            head_begun = true;
+            deadline = now_tick() + HEAD_TICKS;
         }
     }
 }
@@ -1487,33 +1719,10 @@ fn listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
         s.set_tcp_user_timeout(Some(WRITE_TIMEOUT))?;
         s.set_tcp_notsent_lowat(NOTSENT_LOWAT)?;
     }
+    s.set_nonblocking(true)?;
     s.bind(&addr.into())?;
     s.listen(i32::MAX)?;
     Ok(s.into())
-}
-
-#[cfg(target_os = "linux")]
-fn accept_one(l: &std::net::TcpListener) -> io::Result<std::net::TcpStream> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let fd = unsafe {
-        libc::accept4(
-            l.as_raw_fd(),
-            std::ptr::null_mut::<libc::sockaddr>(),
-            std::ptr::null_mut::<libc::socklen_t>(),
-            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { std::net::TcpStream::from_raw_fd(fd) })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn accept_one(l: &std::net::TcpListener) -> io::Result<std::net::TcpStream> {
-    let (s, _) = l.accept()?;
-    s.set_nonblocking(true)?;
-    Ok(s)
 }
 
 const OVERLOAD_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
@@ -1521,10 +1730,6 @@ Connection: close\r\n\
 Retry-After: 1\r\n\
 Content-Length: 0\r\n\
 \r\n";
-
-fn reject_overloaded(s: std::net::TcpStream) {
-    let _ = std::io::Write::write_all(&mut &s, OVERLOAD_RESPONSE);
-}
 
 /// One listener and worker per core on Linux, where SO_REUSEPORT spreads new
 /// connections across them. Other systems get one of each.
@@ -1536,55 +1741,44 @@ fn worker_count() -> usize {
     }
 }
 
-#[cfg(unix)]
-fn too_many_files(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::ENFILE) | Some(libc::EMFILE))
-}
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
 
-#[cfg(unix)]
-const ACCEPT_FD_BACKOFF: Duration = Duration::from_millis(10);
-const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
-
-fn acceptor(
-    l: std::net::TcpListener,
-    worker: tokio::runtime::Handle,
-    files: &'static Files,
-    stop: watch::Receiver<bool>,
-    max_connections: Option<usize>,
-) {
+/// Takes new connections on the worker's own thread, so a connection is never
+/// handed from one thread to another.
+async fn accept(l: std::net::TcpListener, max_connections: Option<usize>) {
+    let Ok(l) = TcpListener::from_std(l) else {
+        return;
+    };
     loop {
-        match accept_one(&l) {
-            Ok(s) => {
-                if SHUTTING_DOWN.load(Ordering::Relaxed) {
-                    break;
+        match l.accept().await {
+            Ok((s, _)) => match Counted::try_new(max_connections) {
+                Some(counted) => {
+                    tokio::spawn(connection(s, counted));
                 }
-                if let Some(counted) = Counted::try_new(max_connections) {
-                    let stop = stop.clone();
-                    worker.spawn(async move {
-                        if let Ok(s) = TcpStream::from_std(s) {
-                            connection(s, files, stop, counted).await;
-                        }
-                    });
-                } else {
-                    reject_overloaded(s);
+                None => {
+                    let _ = s.try_write(OVERLOAD_RESPONSE);
                 }
-            }
-            Err(_) if SHUTTING_DOWN.load(Ordering::Relaxed) => break,
-            #[cfg(unix)]
-            Err(e) if too_many_files(&e) => {
-                thread::sleep(ACCEPT_FD_BACKOFF);
-            }
+            },
             Err(e)
                 if matches!(
                     e.kind(),
                     io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
                 ) => {}
-            Err(_) => thread::sleep(ACCEPT_ERROR_BACKOFF),
+            // Out of file descriptors, most likely. Some will be free soon.
+            Err(_) => tokio::time::sleep(ACCEPT_BACKOFF).await,
         }
     }
 }
 
-fn return_large_blocks_when_freed() {
+/// Chooses what happens to large blocks of memory when they are freed. While
+/// the site loads, compressing takes and frees megabytes for every file, and it
+/// is much quicker to keep them at hand. After that they go back to the system
+/// at once.
+#[cfg_attr(
+    not(all(target_os = "linux", target_env = "gnu")),
+    allow(unused_variables)
+)]
+fn keep_freed_blocks(keep: bool) {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {
@@ -1592,9 +1786,14 @@ fn return_large_blocks_when_freed() {
         }
         const M_TRIM_THRESHOLD: i32 = -1;
         const M_MMAP_THRESHOLD: i32 = -3;
+        let (trim, mmap) = if keep {
+            (64 << 20, 16 << 20)
+        } else {
+            (128 << 10, 128 << 10)
+        };
         unsafe {
-            mallopt(M_TRIM_THRESHOLD, 128 * 1024);
-            mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+            mallopt(M_TRIM_THRESHOLD, trim);
+            mallopt(M_MMAP_THRESHOLD, mmap);
         }
     }
 }
@@ -1612,6 +1811,12 @@ fn return_freed_memory_to_the_system() {
 }
 
 fn main() {
+    // A reload asked for before the site is first loaded has nothing to do,
+    // and must not stop the server, which an unhandled signal would.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+    }
     let mode_name = env_str("MODE", "cache-all");
     let Some(m) = Mode::named(&mode_name) else {
         let names: Vec<&str> = MODES.iter().map(|m| m.0).collect();
@@ -1621,7 +1826,9 @@ fn main() {
     let _ = MODE.set(m);
     let root = env_str("ROOT", "/root/www");
     let port: u16 = env_num("PORT", 80);
-    KEEP_ALIVE_SECS.store(env_num("KEEP_ALIVE", 120u64).max(1), Ordering::Relaxed);
+    let keep_alive = env_num("KEEP_ALIVE", 120u64).clamp(1, 365 * 24 * 3600);
+    let keep_alive_ticks = keep_alive * 1000 / TICK.as_millis() as u64;
+    KEEP_ALIVE_TICKS.store(keep_alive_ticks as u32, Ordering::Relaxed);
     let max_in_memory = env_num("MAX_IN_MEMORY", DEFAULT_MAX_IN_MEMORY);
     let usable = usable_memory();
     let max_connections = match env_num("MAX_CONNECTIONS", 0) {
@@ -1635,11 +1842,14 @@ fn main() {
         usable >> 20,
         HEAD_BUDGET.load(Ordering::Relaxed) >> 20,
     );
+    // Moves the clock that timeouts and the Date header read. Every 10 seconds
+    // it also returns the memory a burst of connections left behind.
     thread::spawn(|| loop {
-        thread::sleep(Duration::from_secs(10));
+        thread::sleep(TICK);
+        let tick = TICKS.fetch_add(1, Ordering::Relaxed);
         let n = OPEN_CONNECTIONS.load(Ordering::Relaxed);
         let peak = PEAK_SINCE_TRIM.load(Ordering::Relaxed);
-        if peak > n + 512 {
+        if tick.is_multiple_of(20) && peak > n + 512 {
             PEAK_SINCE_TRIM.store(n, Ordering::Relaxed);
             return_freed_memory_to_the_system();
         }
@@ -1665,62 +1875,42 @@ fn main() {
         })
         .collect();
 
-    let (loaded, stats) = load(Path::new(&root), max_in_memory, cache_memory);
-    let files: &'static Files = Box::leak(Box::new(loaded));
-    let total = stats.cached_files + stats.disk_files;
-    if total == 0 {
-        eprintln!("no files found under {root}");
+    if !refresh("loaded", &root, max_in_memory, cache_memory) {
+        eprintln!(
+            "no files found under {root}\n\
+             put your website there, or name another folder with ROOT=/path/to/site"
+        );
         std::process::exit(1);
     }
     println!(
-        "loaded {total} files from {root} (cache budget {cache_memory} bytes): {} cached ({} bytes), {} served from disk ({} bytes)",
-        stats.cached_files, stats.cached_bytes, stats.disk_files, stats.disk_bytes,
-    );
-    println!(
         "max in-memory file: {max_in_memory} bytes, max connections: {max_connections_label}, header timeout: {}s, keep-alive idle: {}s, write timeout: {}s, max requests per connection: {MAX_KEEPALIVE_REQUESTS}",
         REQUEST_HEAD_TIMEOUT.as_secs(),
-        KEEP_ALIVE_SECS.load(Ordering::Relaxed),
+        keep_alive,
         WRITE_TIMEOUT.as_secs(),
     );
-    return_large_blocks_when_freed();
-    return_freed_memory_to_the_system();
-    if mode().compression {
-        thread::spawn(move || {
-            recompress(files);
-            return_freed_memory_to_the_system();
-        });
-    }
     println!("listening on {addr} with {n} per-core workers");
 
     let mut stop_txs = Vec::with_capacity(n);
-    #[cfg(unix)]
-    let listener_fds: Vec<i32> = {
-        use std::os::fd::AsRawFd;
-        listeners.iter().map(|l| l.as_raw_fd()).collect()
-    };
     let threads: Vec<_> = listeners
         .into_iter()
-        .map(|std_listener| {
+        .map(|listener| {
             let (stop_tx, mut stop) = watch::channel(false);
             stop_txs.push(stop_tx);
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let worker = rt.handle().clone();
-            let conn_stop = stop.clone();
-            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             thread::spawn(move || {
-                let _ = ready_rx.recv();
-                acceptor(std_listener, worker, files, conn_stop, max_connections)
-            });
-            thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
                 rt.block_on(async move {
-                    tokio::task::yield_now().await;
-                    let _ = ready_tx.send(());
-                    let _ = stop.changed().await;
+                    tokio::select! {
+                        _ = accept(listener, max_connections) => {}
+                        _ = stop.changed() => {}
+                    }
+                    // The listener is closed now. Requests that are being
+                    // answered get time to finish. Idle connections end
+                    // when the runtime is dropped below.
                     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-                    while OPEN_CONNECTIONS.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+                    while BUSY.get() > 0 && Instant::now() < deadline {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 });
@@ -1728,24 +1918,64 @@ fn main() {
         })
         .collect();
 
-    wait_for_shutdown_signal();
+    // Reloads run one at a time on a thread of their own. Asking again while
+    // one runs makes one more follow it, however often that was.
+    let (reload, reloads) = std::sync::mpsc::channel::<()>();
+    thread::spawn(move || {
+        while reloads.recv().is_ok() {
+            while reloads.try_recv().is_ok() {}
+            if !refresh("reloaded", &root, max_in_memory, cache_memory) {
+                println!("reload: no files found under {root}, so the site stays as it was");
+            }
+        }
+    });
+
+    wait_for_shutdown_signal(|| {
+        let _ = reload.send(());
+    });
     println!(
         "shutting down: finishing in-flight requests (up to {} s)",
         SHUTDOWN_TIMEOUT.as_secs()
     );
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
-    #[cfg(unix)]
-    for fd in &listener_fds {
-        unsafe {
-            libc::shutdown(*fd, libc::SHUT_RD);
-        }
-    }
     for stop_tx in &stop_txs {
         let _ = stop_tx.send(true);
     }
     for t in threads {
         let _ = t.join();
     }
+}
+
+/// Reads the site and puts it in use, then starts the slow compression for
+/// it. This is the startup and every reload. False if there is nothing to serve.
+fn refresh(done: &str, root: &str, max_in_memory: usize, cache_memory: usize) -> bool {
+    let old = SITE.load_full();
+    keep_freed_blocks(true);
+    let (files, stats) = load(Path::new(root), max_in_memory, cache_memory, &old);
+    keep_freed_blocks(false);
+    let total = stats.cached_files + stats.disk_files;
+    if total == 0 {
+        return false;
+    }
+    if !files.contains_key("") {
+        println!("warning: {root} has no index.html, so the home page will be \"404 Not Found\"");
+    }
+    println!(
+        "{done} {total} files from {root} (cache budget {cache_memory} bytes): {} cached ({} bytes), {} served from disk ({} bytes)",
+        stats.cached_files, stats.cached_bytes, stats.disk_files, stats.disk_bytes,
+    );
+    let files = Arc::new(files);
+    SITE.store(Arc::clone(&files));
+    drop(old);
+    let load = LOADS.fetch_add(1, Ordering::Relaxed) + 1;
+    return_freed_memory_to_the_system();
+    if mode().compression {
+        thread::spawn(move || {
+            recompress(&files, load);
+            return_freed_memory_to_the_system();
+        });
+    }
+    true
 }
 
 fn probe(addr: SocketAddr) -> io::Result<()> {
@@ -1766,7 +1996,8 @@ fn die_listen(port: u16, e: &io::Error) -> ! {
             .unwrap_or_else(|_| "<binary>".to_owned());
         eprintln!(
             "listen on :{port}: permission denied\n\
-             run as root, `sudo setcap cap_net_bind_service=+ep {bin}`"
+             run it with sudo, or allow it once with `sudo setcap cap_net_bind_service=+ep {bin}`,\n\
+             or pick a port above 1023, like PORT=8080"
         );
     } else if e.kind() == io::ErrorKind::AddrInUse {
         eprintln!("listen on :{port}: port {port} is already in use");
@@ -1790,7 +2021,12 @@ fn raise_nofile() {
     }
 }
 
-fn wait_for_shutdown_signal() {
+/// Returns when the server is told to stop. Until then, every SIGUSR1 calls
+/// `reload`. That is what `systemctl reload` sends. It is not SIGHUP, because
+/// a terminal that closes sends that, and it should still stop a server that
+/// was started in it.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn wait_for_shutdown_signal(reload: impl Fn()) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1798,12 +2034,16 @@ fn wait_for_shutdown_signal() {
         .block_on(async {
             #[cfg(unix)]
             {
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("SIGTERM handler");
-                tokio::select! {
-                    _ = term.recv() => {}
-                    _ = tokio::signal::ctrl_c() => {}
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+                let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
+                let mut usr1 = signal(SignalKind::user_defined1()).expect("SIGUSR1 handler");
+                loop {
+                    tokio::select! {
+                        _ = term.recv() => break,
+                        _ = int.recv() => break,
+                        _ = usr1.recv() => reload(),
+                    }
                 }
             }
             #[cfg(not(unix))]
@@ -1960,6 +2200,115 @@ mod tests {
     }
 
     #[test]
+    fn a_full_cache_keeps_the_small_files() {
+        cache_all();
+        let tmp = Tmp::new("budget");
+        std::fs::write(tmp.0.join("small.bin"), [1u8; 1000]).unwrap();
+        std::fs::write(tmp.0.join("large.bin"), [2u8; 5000]).unwrap();
+        let (files, stats) = load(&tmp.0, DEFAULT_MAX_IN_MEMORY, 2000, &Files::default());
+        assert!(files["small.bin"].disk_path.is_none());
+        assert!(files["large.bin"].disk_path.is_some());
+        assert_eq!((stats.cached_files, stats.cached_bytes), (1, 1000));
+        assert_eq!((stats.disk_files, stats.disk_bytes), (1, 5000));
+
+        // A cache smaller than every file holds none of them.
+        let (files, stats) = load(&tmp.0, DEFAULT_MAX_IN_MEMORY, 500, &Files::default());
+        assert!(files.values().all(|f| f.disk_path.is_some()));
+        assert_eq!((stats.cached_files, stats.cached_bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_file_on_disk_gets_a_new_etag_when_it_changes() {
+        cache_all();
+        let tmp = Tmp::new("etag");
+        let path = tmp.0.join("video.mp4");
+        std::fs::write(&path, [0u8; 4096]).unwrap();
+        let (first, _) = load(&tmp.0, 1024, usize::MAX, &Files::default());
+        let (again, _) = load(&tmp.0, 1024, usize::MAX, &Files::default());
+        assert!(first["video.mp4"].disk_path.is_some());
+        assert_eq!(first["video.mp4"].etag, again["video.mp4"].etag);
+        std::fs::write(&path, [0u8; 4097]).unwrap();
+        let (changed, _) = load(&tmp.0, 1024, usize::MAX, &Files::default());
+        assert_ne!(first["video.mp4"].etag, changed["video.mp4"].etag);
+    }
+
+    #[test]
+    fn a_reload_keeps_what_did_not_change() {
+        cache_all();
+        let tmp = Tmp::new("reload");
+        let page = "<p>the same line again and again</p>\n".repeat(100);
+        std::fs::write(tmp.0.join("index.html"), &page).unwrap();
+        std::fs::write(tmp.0.join("old.html"), &page).unwrap();
+        std::fs::write(tmp.0.join("gone.html"), &page).unwrap();
+        std::fs::write(tmp.0.join("video.mp4"), [0u8; 4096]).unwrap();
+        let (first, _) = load(&tmp.0, 4000, usize::MAX, &Files::default());
+        recompress(&first, LOADS.load(Ordering::Relaxed));
+        assert!(first["index.html"].best.load(Ordering::Relaxed));
+
+        std::fs::write(tmp.0.join("old.html"), "<p>new words</p>").unwrap();
+        std::fs::write(tmp.0.join("new.html"), "<p>hello</p>").unwrap();
+        std::fs::remove_file(tmp.0.join("gone.html")).unwrap();
+        let (second, stats) = load(&tmp.0, 4000, usize::MAX, &first);
+
+        // The unchanged page and video are the very same objects, with the
+        // strong compression done before. The folder points at the same page.
+        assert!(Arc::ptr_eq(&first["index.html"], &second["index.html"]));
+        assert!(Arc::ptr_eq(&second["index.html"], &second[""]));
+        assert!(Arc::ptr_eq(&first["video.mp4"], &second["video.mp4"]));
+        assert!(second["index.html"].best.load(Ordering::Relaxed));
+        // The changed page is new, the added one is there, the removed one is not.
+        assert!(!Arc::ptr_eq(&first["old.html"], &second["old.html"]));
+        assert_eq!(&second["old.html"].body[..], b"<p>new words</p>");
+        assert!(!second["old.html"].best.load(Ordering::Relaxed));
+        assert!(second.contains_key("new.html") && !second.contains_key("gone.html"));
+        // The cache is charged for kept files too.
+        let kept = second["index.html"].pick.load();
+        let copies = kept[ACCEPT_GZIP].body.len() + kept[ACCEPT_BR].body.len();
+        let small = "<p>new words</p>".len() + "<p>hello</p>".len();
+        assert_eq!(stats.cached_bytes, page.len() + copies + small);
+        assert_eq!((stats.cached_files, stats.disk_files), (3, 1));
+    }
+
+    #[test]
+    fn one_connection_answers_requests_in_order() {
+        cache_all();
+        let tmp = Tmp::new("conn");
+        std::fs::write(tmp.0.join("index.html"), b"<p>hi</p>").unwrap();
+        std::fs::write(tmp.0.join("big.bin"), [7u8; 3000]).unwrap();
+        let (files, _) = load(&tmp.0, 1024, 1 << 20, &Files::default());
+        SITE.store(Arc::new(files));
+        let l = listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = l.local_addr().unwrap();
+        thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(accept(l, None));
+        });
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        c.write_all(
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n\
+              GET /big.bin HTTP/1.1\r\nHost: x\r\nRange: bytes=10-19\r\n\r\n\
+              GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut all = Vec::new();
+        c.read_to_end(&mut all).unwrap();
+        let text = String::from_utf8_lossy(&all);
+        let at = |status: &str| {
+            text.find(status)
+                .unwrap_or_else(|| panic!("{status}\n{text}"))
+        };
+        let (ok, part, missing) = (at("200 OK"), at("206 Partial"), at("404 Not Found"));
+        assert!(ok < part && part < missing, "{text}");
+        assert!(text.contains("<p>hi</p>"), "{text}");
+        assert!(text.contains("content-range: bytes 10-19/3000"), "{text}");
+        assert!(all.windows(10).any(|w| w == [7u8; 10]), "{text}");
+        assert!(text.contains("connection: close"), "{text}");
+    }
+
+    #[test]
     fn accept_encoding_prefers_brotli_then_gzip() {
         assert_eq!(accept_mask_of(""), ACCEPT_IDENTITY);
         assert_eq!(accept_mask_of("identity"), ACCEPT_IDENTITY);
@@ -1994,7 +2343,12 @@ mod tests {
         std::fs::write(tmp.0.join("app.js"), js).unwrap();
         std::fs::write(tmp.0.join("big.html"), big.as_bytes()).unwrap();
 
-        let (files, _) = load(&tmp.0, DEFAULT_MAX_IN_MEMORY, 64 * 1024 * 1024);
+        let (files, _) = load(
+            &tmp.0,
+            DEFAULT_MAX_IN_MEMORY,
+            64 * 1024 * 1024,
+            &Files::default(),
+        );
         let mut out = Vec::new();
         let reply = handle(&files, &req("GET", "/favicon.ico", b""), &mut out);
         let text = String::from_utf8(out).unwrap();
@@ -2004,7 +2358,12 @@ mod tests {
         assert!(reply.big_body.is_none());
 
         std::fs::write(tmp.0.join("favicon.png"), b"png-bytes").unwrap();
-        let (files, _) = load(&tmp.0, DEFAULT_MAX_IN_MEMORY, 64 * 1024 * 1024);
+        let (files, _) = load(
+            &tmp.0,
+            DEFAULT_MAX_IN_MEMORY,
+            64 * 1024 * 1024,
+            &Files::default(),
+        );
         for target in ["/favicon.ico", "/Favicon.ICO", "/favicon%2Eico"] {
             let mut out = Vec::new();
             handle(&files, &req("GET", target, b""), &mut out);
@@ -2032,7 +2391,12 @@ mod tests {
         assert_eq!(header(&text, "location"), Some("/favicon.png"), "{text}");
 
         std::fs::write(tmp.0.join("favicon.ico"), b"ico-bytes").unwrap();
-        let (files, _) = load(&tmp.0, DEFAULT_MAX_IN_MEMORY, 64 * 1024 * 1024);
+        let (files, _) = load(
+            &tmp.0,
+            DEFAULT_MAX_IN_MEMORY,
+            64 * 1024 * 1024,
+            &Files::default(),
+        );
         let mut out = Vec::new();
         let reply = handle(&files, &req("GET", "/favicon.ico", b"identity"), &mut out);
         let text = String::from_utf8(out).unwrap();
