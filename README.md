@@ -1,74 +1,39 @@
 # Raw Rust Web Server
 
-A fast static file server written in Rust with no web framework ([Tokio](https://tokio.rs) and a hand-written HTTP/1.1 layer). It runs behind Cloudflare, which adds HTTPS for your visitors. Run a few commands, and your site is live.
+A fast static file server written in Rust with no web framework ([Tokio](https://tokio.rs) and a hand-written HTTP/1.1 layer). It runs behind Cloudflare, which adds HTTPS for your visitors. Run one command, and your site is live.
 
 **Benchmark:** 715,813 requests per second (home page with Brotli, 256 connections). See [Benchmarks](#benchmarks).
 
 ---
 
-## Step 1 — Install Rust + update your server
+## Step 1 — Install
 
-These steps are for Ubuntu and Debian. Run these in your terminal, one at a time. If a command says `sudo: command not found`, you are already root: run it without `sudo`.
-
-```bash
-sudo apt update && sudo apt upgrade -y
-```
+Run this on your server:
 
 ```bash
-sudo apt install -y build-essential curl git
+curl -fsSL https://raw.githubusercontent.com/dumptcp/rawrustwebserver/main/install.sh | sudo sh
 ```
 
-> ⚠️ **Warning:** the reboot below will take your server offline for a minute or two while it restarts.
+It downloads the server, makes a folder for your website, and starts the server. The server also starts again after every reboot. When it's done, it prints where your website folder is: `/root/www` if you are logged in as root, or `www` in your own home folder (like `/home/ubuntu/www`) if you are not.
+
+To check, run:
 
 ```bash
-sudo reboot
+curl -s http://127.0.0.1/ | head
 ```
 
-Reconnect to your server after it comes back up, then continue:
+You should see a test page that says `It works`.
 
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-```
-
-```bash
-. "$HOME/.cargo/env"
-```
-
-Check it worked (you need Rust 1.88 or newer, and rustup installs the latest):
-
-```bash
-cargo --version
-```
+- It works on Linux with Intel, AMD, or ARM processors. That means any Linux that uses systemd, which is nearly all of them: Ubuntu, Debian, Fedora, Rocky, Arch, and others. On one that doesn't, such as Alpine, it installs the program and tells you how to start it.
+- If a command says `sudo: command not found`, you are already root: run it without `sudo`.
+- If it says `curl: command not found`, run `sudo apt install -y curl` first.
+- The installer is a short script you can read first: [install.sh](install.sh). To build the program yourself instead, see [Build it yourself](#build-it-yourself).
 
 ---
 
-## Step 2 — Download and build
+## Step 2 — Add your website files
 
-```bash
-cd ~ && git clone https://github.com/dumptcp/rawrustwebserver.git
-```
-
-```bash
-cd ~/rawrustwebserver
-```
-
-> 💡 **Less than 1 GB of RAM?** (`free -m` shows it.) Add a temporary swap file first, or the build can run out of memory. It lasts until the next reboot:
->
-> ```bash
-> sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
-> ```
-
-```bash
-cargo build --release --locked
-```
-
-The first build downloads what it needs and takes a few minutes. The finished program is `target/release/rawstatic`.
-
----
-
-## Step 3 — Add your website files
-
-Your website goes in `/root/www`, and the home page must be `/root/www/index.html`:
+Your website goes in the folder from Step 1, and the home page must be `index.html`:
 
 ```
 /root/www/
@@ -78,21 +43,17 @@ Your website goes in `/root/www`, and the home page must be `/root/www/index.htm
     └── index.html
 ```
 
-Create the folder:
+Upload your files into it, for example with FileZilla or WinSCP. Log in with the same user you used in Step 1. Then tell the server to read them:
 
 ```bash
-sudo mkdir -p /root/www
+sudo systemctl reload rawstatic
 ```
 
-Then upload your files into it, for example with FileZilla or WinSCP (log in as `root`). No website yet? Make a test page:
-
-```bash
-echo '<h1>It works</h1>' | sudo tee /root/www/index.html
-```
+Do this every time you change your website. Visitors don't notice it: the server keeps answering while it reads your files, and only the files that changed are compressed again.
 
 ---
 
-## Step 4 — Set up Cloudflare
+## Step 3 — Set up Cloudflare
 
 This server is made to sit behind Cloudflare. In your Cloudflare dashboard:
 
@@ -102,13 +63,21 @@ This server is made to sit behind Cloudflare. In your Cloudflare dashboard:
 
 Flexible is required. This server speaks plain HTTP on port 80, and Cloudflare adds HTTPS for your visitors. With **Full** or **Full (strict)**, Cloudflare tries to reach your server over HTTPS and your visitors get an error page.
 
+Visitors can now open `https://yourdomain`.
+
 Optional: Cloudflare doesn't keep copies of your pages on its own. To let it keep them as long as browsers do, add a Cache Rule (Caching → Cache Rules) set to **Eligible for cache**, with Edge TTL **Use cache-control header if present** and Browser TTL **Respect origin**.
 
 ---
 
-## Step 5 — Open the firewall for Cloudflare
+## Step 4 — Open the firewall for Cloudflare
 
-> ⚠️ **Warning:** this firewall lets **only Cloudflare** reach your website, so finish Step 4 first. Everything else coming in is blocked, except SSH.
+> ⚠️ **Warning:** this firewall lets **only Cloudflare** reach your website, so finish Step 3 first. Everything else coming in is blocked, except SSH.
+
+Download the firewall file:
+
+```bash
+curl -fsSLo ~/cloudflare.conf https://raw.githubusercontent.com/dumptcp/rawrustwebserver/main/cloudflare.conf
+```
 
 Check which port your SSH uses. It's the number after the colon, usually `22`:
 
@@ -119,19 +88,19 @@ sudo ss -ltnp | grep sshd
 If it isn't `22`, open the firewall file and change `SSH_PORT` at the top. Leave `WEB_PORT` at 80.
 
 ```bash
-nano ~/rawrustwebserver/cloudflare.conf
+nano ~/cloudflare.conf
 ```
 
 > ⚠️ **Warning:** a wrong `SSH_PORT` locks you out of your server. After loading the firewall, open a second SSH window and make sure you can log in before you close the first one.
 
-Load the firewall:
+Load the firewall. These commands are for Ubuntu and Debian:
 
 ```bash
 sudo apt install -y nftables
 ```
 
 ```bash
-sudo nft -f ~/rawrustwebserver/cloudflare.conf
+sudo nft -f ~/cloudflare.conf
 ```
 
 Verify it's active:
@@ -143,7 +112,7 @@ sudo nft list table inet webfw
 The rules are gone after a reboot unless you save them. To keep them:
 
 ```bash
-sudo cp ~/rawrustwebserver/cloudflare.conf /etc/nftables.conf
+sudo cp ~/cloudflare.conf /etc/nftables.conf
 ```
 
 ```bash
@@ -152,64 +121,38 @@ sudo systemctl enable nftables
 
 ---
 
-## Step 6 — Run the server
-
-```bash
-cd ~/rawrustwebserver
-```
-
-```bash
-sudo ./target/release/rawstatic
-```
-
-It's ready when it prints `listening on` with port 80, for example `listening on [::]:80 with 4 per-core workers`. To check, open a second terminal and run:
-
-```bash
-curl -s http://127.0.0.1/ | head
-```
-
-You should see your home page. Visitors can now open `https://yourdomain`. This runs the recommended version, `cache-all`. To run another one, see [Pick a version](#pick-a-version).
-
----
-
-## Step 7 — Keep it running
-
-The server stops when you close the terminal. To keep it running in the background and start it on every boot, stop it first (`Ctrl+C`), then paste this whole block:
-
-```bash
-sudo tee /etc/systemd/system/rawstatic.service >/dev/null <<EOF
-[Unit]
-Description=Raw Rust web server
-After=network.target
-
-[Service]
-ExecStart=$HOME/rawrustwebserver/target/release/rawstatic
-Restart=on-failure
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-EOF
-sudo systemctl daemon-reload && sudo systemctl enable --now rawstatic
-```
+## Everyday commands
 
 | To | Run |
 |---|---|
-| Restart (after you change your site) | `sudo systemctl restart rawstatic` |
+| Read your website again (after you change it) | `sudo systemctl reload rawstatic` |
+| Restart (after you change a setting) | `sudo systemctl restart rawstatic` |
 | Stop | `sudo systemctl stop rawstatic` |
 | See what it printed | `sudo journalctl -u rawstatic -n 50` |
+
+To update to the newest version, run the command from Step 1 again. It keeps your website and your settings.
+
+To remove the server, run this. Your website folder stays:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dumptcp/rawrustwebserver/main/install.sh | sudo sh -s -- uninstall
+```
 
 ---
 
 ## Pick a version
 
-The server has 8 versions. They differ in how long browsers keep your files, and in whether the server compresses files itself. It runs `cache-all` unless you pick another one with `MODE`, and you don't need to build again:
+The server has 8 versions. They differ in how long browsers keep your files, and in whether the server compresses files itself. It runs `cache-all`, the recommended one, unless you pick another one with `MODE`. Open the service file:
 
 ```bash
-sudo env MODE=cache-1-minute ./target/release/rawstatic
+sudo nano /etc/systemd/system/rawstatic.service
 ```
 
-With the service from Step 7, add the line `Environment=MODE=cache-1-minute` under `[Service]` in `/etc/systemd/system/rawstatic.service`, then run `sudo systemctl daemon-reload && sudo systemctl restart rawstatic`.
+Add the line `Environment=MODE=cache-1-minute` under `[Service]`, save, then run:
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl restart rawstatic
+```
 
 | MODE | Compression | HTML cache | Asset cache | Best for |
 |---|---|---|---|---|
@@ -235,34 +178,71 @@ With the service from Step 7, add the line `Environment=MODE=cache-1-minute` und
 ## Notes + Tips and Tricks
 
 - This is a **static** server. It serves HTML, CSS, JS, images, video, and other files. It does **not** run PHP, Python, or other server-side code. A form that sends data to it gets `405 Method Not Allowed`.
-- Files are read once, at startup. After changing anything in `/root/www`, restart the server. Build again only after `git pull` or after you change `main.rs` or `Cargo.toml`.
+- Files are read at startup and on every reload. After changing anything in your website folder, run `sudo systemctl reload rawstatic`. For a moment, a reload needs memory for the changed files twice.
 - Changed a CSS file, script, or picture, but visitors still see the old one? Those are kept for a year. Give the file a new name (or link to `style.css?v=2`), and purge Cloudflare (Caching → Configuration → Purge Everything).
 - `/about` and `/about/` both open `about/index.html`.
-- For your own "page not found" page, put a `404.html` in `/root/www`. Start the links inside it with `/` (for example `/style.css`).
+- For your own "page not found" page, put a `404.html` in your website folder. Start the links inside it with `/` (for example `/style.css`).
 - Names that start with a dot (`.env`, `.git`) are never served. The `.well-known` folder is.
-- Fonts, scripts, analytics, and embeds such as YouTube work from any `https://` address. To make that stricter, edit `CONTENT_SECURITY_POLICY_VALUE` in `main.rs`.
+- Fonts, scripts, analytics, and embeds such as YouTube work from any `https://` address. To make that stricter, edit `CONTENT_SECURITY_POLICY_VALUE` in `main.rs` and [build it yourself](#build-it-yourself).
 - Files over 2 MB are read from disk instead of memory. Video and audio still play and seek.
-- Out of memory? Start it with a smaller cache: `sudo env CACHE_MEMORY=128M ./target/release/rawstatic`.
-- `port 80 is already in use`? Another web server has port 80. Stop it with `sudo systemctl disable --now nginx` (or `apache2`).
-- To update: `cd ~/rawrustwebserver && git pull`, then build again (Step 2) and restart.
-- A build acting strange? Run `cargo clean` in the folder, then build again.
+- A big website? Startup uses every processor core to read and compress your files, so even thousands of pages load in a few seconds. The strongest compression is done afterwards, and only while the processor has nothing else to do.
+- Out of memory? Give it a smaller cache with `CACHE_MEMORY=128M`. See [Settings](#settings).
+- `port 80 is already in use`? Another web server has port 80. Stop it with `sudo systemctl disable --now nginx` (or `apache2`), then run `sudo systemctl restart rawstatic`.
+- No Cloudflare yet? Your site already answers at `http://` and your server's IP address. Cloudflare is what adds HTTPS.
+- Can't reach your site from outside? On a cloud server (AWS, Oracle, Google, Azure), also allow port 80 in the provider's own firewall settings. On Fedora, Rocky, and others with firewalld, open it with `sudo firewall-cmd --permanent --add-service=http && sudo firewall-cmd --reload`.
 - To remove the firewall: `sudo nft delete table inet webfw`.
-- The steps are for Linux. The server also builds on macOS and Windows for testing, but `cloudflare.conf` is for Linux only.
 
 ---
 
 ## Settings
 
-Most sites need none of these. To use one, put it in front of the command, like `sudo env CACHE_MEMORY=512M ./target/release/rawstatic`. With the service, add a line such as `Environment=CACHE_MEMORY=512M` under `[Service]`, then run `sudo systemctl daemon-reload && sudo systemctl restart rawstatic`.
+Most sites need none of these. To use one, open the service file with `sudo nano /etc/systemd/system/rawstatic.service`, add a line such as `Environment=CACHE_MEMORY=512M` under `[Service]`, then run `sudo systemctl daemon-reload && sudo systemctl restart rawstatic`.
 
 | Setting | Default | What it does |
 |---|---|---|
 | `MODE` | `cache-all` | Which version runs. See [Pick a version](#pick-a-version) |
-| `ROOT` | `/root/www` | The folder with your website |
+| `ROOT` | `/root/www` | The folder with your website. The installer sets this for you |
+| `PORT` | `80` | The port it listens on. Ports under 1024 need root |
 | `CACHE_MEMORY` | ¼ of RAM | Memory for your files and their compressed copies, like `256M` or `1G`. Files that don't fit are read from disk |
 | `MAX_IN_MEMORY` | `2097152` (2 MB) | Files bigger than this many bytes are always read from disk |
 | `MAX_CONNECTIONS` | no limit | Connections served at once. Extra ones get `503 Service Unavailable` |
 | `KEEP_ALIVE` | `120` | Seconds an idle connection stays open |
+
+---
+
+## Build it yourself
+
+You only need this to change the code, or if you'd rather not run a ready-made program. Get your own copy (this needs git: `sudo apt install -y git`) and run the installer inside it:
+
+```bash
+cd ~ && git clone https://github.com/dumptcp/rawrustwebserver.git
+```
+
+```bash
+cd ~/rawrustwebserver && sudo sh install.sh
+```
+
+Inside a copy, the installer builds that copy and then sets everything up as in Step 1. The build takes a few minutes. It fetches Rust for the build and removes it again when it's done. After you change the code, or after `git pull`, run `sudo sh install.sh` again.
+
+> 💡 **Less than 1 GB of RAM?** (`free -m` shows it.) Add a temporary swap file first, or the build can run out of memory. It lasts until the next reboot:
+>
+> ```bash
+> sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+> ```
+
+To build by hand, install Rust 1.88 or newer from [rustup.rs](https://rustup.rs) and run:
+
+```bash
+cargo build --release --locked
+```
+
+The finished program is `target/release/rawstatic`. To try it without root on another port:
+
+```bash
+ROOT=/path/to/your/site PORT=8080 ./target/release/rawstatic
+```
+
+It's ready when it prints `listening on`, for example `listening on [::]:8080 with 4 per-core workers`. A build acting strange? Run `cargo clean` in the folder, then build again. The server also builds on macOS and Windows for testing, but `install.sh` and `cloudflare.conf` are for Linux only.
 
 ---
 

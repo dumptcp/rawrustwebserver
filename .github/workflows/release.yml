@@ -1,0 +1,81 @@
+# Makes the ready-made programs that install.sh downloads. Each push to main
+# that changes the server is tested, built, and published as a new release.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [main.rs, Cargo.toml, Cargo.lock, .github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One at a time, so the newest build is the one that ends up marked latest.
+concurrency: release
+
+env:
+  NAME: rawstatic
+  TAG: build-${{ github.run_number }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # AlmaLinux 8 has glibc 2.28, so this build runs on every Linux since 2018.
+      - name: Test and build
+        run: |
+          docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=target/gnu almalinux:8 sh -ec '
+            dnf -y -q install gcc
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+            . "$HOME/.cargo/env"
+            cargo test --release --locked
+            cargo build --release --locked'
+
+      # A build with everything inside, for Alpine and for older systems.
+      - name: Build the static program
+        run: |
+          docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=target/musl rust:alpine \
+            cargo build --release --locked
+
+      - name: Check that both programs answer
+        run: |
+          mkdir site && echo hello > site/index.html
+          for program in "target/gnu/release/$NAME" "target/musl/release/$NAME"; do
+            ROOT=site PORT=8080 "$program" &
+            sleep 2
+            test "$(curl -s http://127.0.0.1:8080/)" = hello
+            kill $!
+            wait
+          done
+
+      - name: Upload
+        run: |
+          mkdir dist
+          cp "target/gnu/release/$NAME" "dist/$NAME-linux-${{ matrix.arch }}"
+          cp "target/musl/release/$NAME" "dist/$NAME-linux-${{ matrix.arch }}-musl"
+          for file in dist/*; do sha256sum "$file" | cut -d " " -f 1 > "$file.sha256"; done
+          # A prerelease for now: install.sh only looks at the latest full
+          # release, and this one is not complete until both jobs are done.
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Build $GITHUB_RUN_NUMBER" \
+            --notes "Ready-made programs for install.sh, built from $GITHUB_SHA." --prerelease || true
+          gh release upload "$TAG" dist/* --clobber
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Mark the new build as the latest, and keep the three newest
+        run: |
+          gh release edit "$TAG" --prerelease=false --latest
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^build-' | tail -n +4 |
+            while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
