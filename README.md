@@ -184,7 +184,7 @@ sudo systemctl daemon-reload && sudo systemctl restart rawstatic
 - `/about` and `/about/` both open `about/index.html`.
 - For your own "page not found" page, put a `404.html` in your website folder. Start the links inside it with `/` (for example `/style.css`).
 - Names that start with a dot (`.env`, `.git`) are never served. The `.well-known` folder is.
-- Fonts, scripts, analytics, and embeds such as YouTube work from any `https://` address. To make that stricter, edit `CONTENT_SECURITY_POLICY_VALUE` in `main.rs` and [build it yourself](#build-it-yourself).
+- Fonts, scripts, analytics, and embeds such as YouTube work from any `https://` address. To change the content security policy, set `CSP` in the service file: `CSP=strict` allows only your own files (no inline scripts or styles, no other sites), `CSP=off` sends none, and any other value is sent as it is. A site that runs WebAssembly needs `'wasm-unsafe-eval'` in `script-src`, so give it a full policy.
 - Files over 2 MB are read from disk instead of memory. Video and audio still play and seek.
 - A big website? Startup uses every processor core to read and compress your files, so even thousands of pages load in a few seconds. The strongest compression is done afterwards, and only while the processor has nothing else to do.
 - Set this server up by hand with the older instructions? Run the command from Step 1 once. It keeps your website, your service file, and your settings, and it makes `sudo systemctl reload rawstatic` work.
@@ -209,6 +209,7 @@ Most sites need none of these. To use one, open the service file with `sudo nano
 | `MAX_IN_MEMORY` | `2097152` (2 MB) | Files bigger than this many bytes are always read from disk |
 | `MAX_CONNECTIONS` | no limit | Connections served at once. Extra ones get `503 Service Unavailable` |
 | `MAX_CONNECTIONS_PER_IP` | `0` (no limit) | Connections one address may hold at once. `0` means no limit. Extra ones get `503 Service Unavailable`. Behind Cloudflare every visitor arrives from Cloudflare's addresses, so a low value would limit all visitors together; connections from the same machine (127.0.0.1) are never limited |
+| `CSP` | built in | `strict`, `off`, or your own policy. See [Notes](#notes--tips-and-tricks) |
 | `KEEP_ALIVE` | `120` | Seconds an idle connection stays open. A connection is also closed after 100,000 requests |
 
 ---

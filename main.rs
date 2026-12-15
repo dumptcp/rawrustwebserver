@@ -266,7 +266,7 @@ const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; \
     img-src 'self' https: data: blob:; \
     media-src 'self' https: data: blob:; \
     style-src 'self' 'unsafe-inline' https:; \
-    script-src 'self' 'unsafe-inline' https: 'wasm-unsafe-eval'; \
+    script-src 'self' 'unsafe-inline' https:; \
     worker-src 'self' blob:; \
     font-src 'self' https: data:; \
     connect-src 'self' https:; \
@@ -735,12 +735,46 @@ fn file_headers(
     }
 }
 
+const STRICT_CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; \
+    script-src 'self'; \
+    style-src 'self'; \
+    img-src 'self' data:; \
+    font-src 'self'; \
+    connect-src 'self'; \
+    media-src 'self'; \
+    object-src 'none'; \
+    base-uri 'none'; \
+    form-action 'self'; \
+    frame-ancestors 'none'";
+
+fn parse_csp(setting: &str) -> Option<String> {
+    match setting.trim() {
+        "" => Some(CONTENT_SECURITY_POLICY_VALUE.to_owned()),
+        "strict" => Some(STRICT_CONTENT_SECURITY_POLICY_VALUE.to_owned()),
+        "off" => None,
+        custom if custom.bytes().all(|b| (0x20..0x7f).contains(&b)) => Some(custom.to_owned()),
+        _ => Some(CONTENT_SECURITY_POLICY_VALUE.to_owned()),
+    }
+}
+
+fn csp_value() -> Option<&'static str> {
+    static CSP: OnceLock<Option<String>> = OnceLock::new();
+    CSP.get_or_init(|| parse_csp(&env_str("CSP", "")))
+        .as_deref()
+}
+
 fn file_tail() -> &'static [u8] {
     static TAIL: OnceLock<Vec<u8>> = OnceLock::new();
     TAIL.get_or_init(|| {
         let mut h = Vec::new();
         for (n, v) in SECURITY {
-            push_header(&mut h, n, v);
+            if *n == "content-security-policy" {
+                if let Some(csp) = csp_value() {
+                    push_header(&mut h, n, csp);
+                }
+            } else {
+                push_header(&mut h, n, v);
+            }
         }
         h.extend_from_slice(b"date: ");
         h
@@ -2557,6 +2591,34 @@ mod tests {
         drop((second, again, held));
         assert!(PER_IP.lock().unwrap().get(&a).is_none());
         PER_IP_LIMIT.store(DEFAULT_PER_IP, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_content_security_policy_can_be_chosen() {
+        assert_eq!(
+            parse_csp("").as_deref(),
+            Some(CONTENT_SECURITY_POLICY_VALUE)
+        );
+        assert!(!CONTENT_SECURITY_POLICY_VALUE.contains("wasm-unsafe-eval"));
+        assert_eq!(
+            parse_csp("strict").as_deref(),
+            Some(STRICT_CONTENT_SECURITY_POLICY_VALUE)
+        );
+        assert!(!STRICT_CONTENT_SECURITY_POLICY_VALUE.contains("unsafe-inline"));
+        assert_eq!(parse_csp("off"), None);
+        assert_eq!(
+            parse_csp("default-src 'self'").as_deref(),
+            Some("default-src 'self'")
+        );
+        assert_eq!(
+            parse_csp("a\r\nset-cookie: x").as_deref(),
+            Some(CONTENT_SECURITY_POLICY_VALUE)
+        );
+        let tail = String::from_utf8_lossy(file_tail()).into_owned();
+        assert!(
+            tail.contains("content-security-policy: default-src 'self'; "),
+            "{tail}"
+        );
     }
 
     #[test]
