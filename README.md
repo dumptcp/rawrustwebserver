@@ -246,7 +246,7 @@ The finished program is `target/release/rawstatic`. To try it without root on an
 ROOT=/path/to/your/site PORT=8080 ./target/release/rawstatic
 ```
 
-It's ready when it prints a line that starts with `listening on`. After you change the website, run `kill -USR1 $(pidof rawstatic)` in a second window to make it read the files again. A build acting strange? Run `cargo clean` in the folder, then build again.
+It's ready when it prints a line that starts with `listening on`. After you change the website, run `kill -USR1 $(pidof rawstatic)` (or `kill -HUP`) in a second window to make it read the files again. A build acting strange? Run `cargo clean` in the folder, then build again.
 
 ---
 
