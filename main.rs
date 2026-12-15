@@ -483,10 +483,6 @@ fn parse_pos(s: &str) -> Option<usize> {
     Some(n)
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
@@ -554,6 +550,8 @@ struct Variant {
     body: Bytes,
     enc: Option<&'static str>,
     head: Bytes,
+    etag: String,
+    not_modified: Bytes,
 }
 type PickTable = [Variant; 3];
 
@@ -566,7 +564,8 @@ struct File {
     size: usize,
     pick: ArcSwap<PickTable>,
     ranges: bool,
-    not_modified: Bytes,
+    last_modified: String,
+    modified: u64,
     is_404_page: bool,
     best: AtomicBool,
 }
@@ -605,6 +604,34 @@ fn status_line(h: &mut Vec<u8>, status: &str) {
     h.extend_from_slice(b"\r\n");
 }
 
+fn variant_etag(etag: &str, enc: Option<&str>) -> String {
+    match enc {
+        Some(enc) => format!("W/{}-{}\"", etag.trim_end_matches('"'), if enc == "br" { "br" } else { "gz" }),
+        None => etag.to_owned(),
+    }
+}
+
+fn etag_core(tag: &[u8]) -> &[u8] {
+    let tag = tag.trim_ascii();
+    tag.strip_prefix(b"W/").unwrap_or(tag)
+}
+
+fn etag_matches(list: &[u8], etag: &str) -> bool {
+    let ours = etag_core(etag.as_bytes());
+    list.split(|&b| b == b',').any(|t| {
+        let t = etag_core(t);
+        t == b"*" || t == ours
+    })
+}
+
+fn not_modified_since(ims: &[u8], modified: u64) -> bool {
+    std::str::from_utf8(ims)
+        .ok()
+        .and_then(|s| httpdate::parse_http_date(s.trim()).ok())
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .is_some_and(|t| modified <= t.as_secs())
+}
+
 fn file_headers(h: &mut Vec<u8>, f: &File, enc: Option<&str>, content_range: Option<&str>) {
     if f.is_404_page {
         push_header(h, "cache-control", &mode().error_cc);
@@ -619,7 +646,8 @@ fn file_headers(h: &mut Vec<u8>, f: &File, enc: Option<&str>, content_range: Opt
             push_header(h, "content-range", cr);
         }
         if mode().etags {
-            push_header(h, "etag", &f.etag);
+            push_header(h, "etag", &variant_etag(&f.etag, enc));
+            push_header(h, "last-modified", &f.last_modified);
         }
         push_header(h, "cache-control", &f.cc);
         if mode().compression {
@@ -650,10 +678,22 @@ fn build_variant(f: &File, body: Bytes, enc: Option<&'static str>) -> Variant {
     status_line(&mut h, code);
     push_header(&mut h, "content-length", &body.len().to_string());
     file_headers(&mut h, f, enc, None);
+    let etag = variant_etag(&f.etag, enc);
+    let mut nm = Vec::with_capacity(256);
+    status_line(&mut nm, NOT_MODIFIED);
+    push_header(&mut nm, "etag", &etag);
+    push_header(&mut nm, "last-modified", &f.last_modified);
+    push_header(&mut nm, "cache-control", &f.cc);
+    if mode().compression {
+        push_header(&mut nm, "vary", "Accept-Encoding");
+    }
+    nm.extend_from_slice(b"date: ");
     Variant {
         body,
         enc,
         head: Bytes::from(h.into_boxed_slice()),
+        etag,
+        not_modified: Bytes::from(nm.into_boxed_slice()),
     }
 }
 
@@ -750,14 +790,10 @@ fn load_file(
     } else {
         (None, None)
     };
-    let mut nm = Vec::with_capacity(256);
-    status_line(&mut nm, NOT_MODIFIED);
-    push_header(&mut nm, "etag", &etag);
-    push_header(&mut nm, "cache-control", &cc);
-    if mode().compression {
-        push_header(&mut nm, "vary", "Accept-Encoding");
-    }
-    nm.extend_from_slice(b"date: ");
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let modified = mtime
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let f = File {
         ctype,
         cc,
@@ -767,7 +803,8 @@ fn load_file(
         size,
         pick: Default::default(),
         ranges: gz.is_none() && br.is_none(),
-        not_modified: Bytes::from(nm.into_boxed_slice()),
+        last_modified: httpdate::fmt_http_date(mtime),
+        modified,
         is_404_page: false,
         best: AtomicBool::new(false),
     };
@@ -832,7 +869,8 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize, old: &Files) -> 
             size: f.size,
             pick: Default::default(),
             ranges: f.ranges,
-            not_modified: f.not_modified.clone(),
+            last_modified: f.last_modified.clone(),
+            modified: f.modified,
             is_404_page: true,
             best: AtomicBool::new(f.best.load(Ordering::Relaxed)),
         };
@@ -980,6 +1018,7 @@ struct Req<'a> {
     http11: bool,
     accept_encoding: &'a [u8],
     if_none_match: Option<&'a [u8]>,
+    if_modified_since: Option<&'a [u8]>,
     range: Option<&'a [u8]>,
     if_range: Option<&'a [u8]>,
     close: bool,
@@ -994,6 +1033,7 @@ fn read_req<'b>(r: &httparse::Request<'_, 'b>) -> Req<'b> {
         http11: r.version == Some(1),
         accept_encoding: b"",
         if_none_match: None,
+        if_modified_since: None,
         range: None,
         if_range: None,
         close: false,
@@ -1009,6 +1049,8 @@ fn read_req<'b>(r: &httparse::Request<'_, 'b>) -> Req<'b> {
             q.accept_encoding = h.value;
         } else if n.eq_ignore_ascii_case("if-none-match") {
             q.if_none_match = Some(h.value);
+        } else if n.eq_ignore_ascii_case("if-modified-since") {
+            q.if_modified_since = Some(h.value);
         } else if n.eq_ignore_ascii_case("range") {
             q.range = Some(h.value);
         } else if n.eq_ignore_ascii_case("if-range") {
@@ -1248,13 +1290,20 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
         };
     };
 
-    if mode().etags
-        && q.if_none_match
-            .is_some_and(|inm| contains(inm, f.etag.as_bytes()))
-    {
-        out.extend_from_slice(&f.not_modified);
-        push_date_end(out);
-        return done(keep);
+    if mode().etags {
+        let table = f.pick.load();
+        let v = &table[accept_mask(q.accept_encoding)];
+        let fresh = match q.if_none_match {
+            Some(inm) => etag_matches(inm, &v.etag),
+            None => q
+                .if_modified_since
+                .is_some_and(|ims| not_modified_since(ims, f.modified)),
+        };
+        if fresh {
+            out.extend_from_slice(&v.not_modified);
+            push_date_end(out);
+            return done(keep);
+        }
     }
     send_file(out, f, q, head, keep)
 }
@@ -1273,7 +1322,10 @@ fn send_file(out: &mut Vec<u8>, f: &Arc<File>, q: &Req, head: bool, keep: bool) 
     };
     let current = q
         .if_range
-        .is_none_or(|ir| ir.is_empty() || (mode().etags && ir == f.etag.as_bytes()));
+        .is_none_or(|ir| {
+            ir.is_empty()
+                || (mode().etags && (ir == f.etag.as_bytes() || ir == f.last_modified.as_bytes()))
+        });
     let range = q
         .range
         .filter(|_| f.ranges && current && !head && !f.is_404_page)
@@ -1985,6 +2037,7 @@ mod tests {
             http11: true,
             accept_encoding: ae,
             if_none_match: None,
+            if_modified_since: None,
             range: None,
             if_range: None,
             close: false,
@@ -2253,6 +2306,52 @@ mod tests {
         assert!(text.contains("content-range: bytes 10-19/3000"), "{text}");
         assert!(all.windows(10).any(|w| w == [7u8; 10]), "{text}");
         assert!(text.contains("connection: close"), "{text}");
+    }
+
+    #[test]
+    fn validators_are_per_encoding_and_parsed_as_lists() {
+        cache_all();
+        let tmp = Tmp::new("validators");
+        let page = "<p>the same line again and again</p>\n".repeat(100);
+        std::fs::write(tmp.0.join("index.html"), &page).unwrap();
+        let (files, _) = load(&tmp.0, DEFAULT_MAX_IN_MEMORY, usize::MAX, &Files::default());
+        let get = |ae: &[u8], inm: Option<&[u8]>, ims: Option<&[u8]>| {
+            let mut q = req("GET", "/", ae);
+            q.if_none_match = inm;
+            q.if_modified_since = ims;
+            let mut out = Vec::new();
+            handle(&files, &q, &mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let plain = get(b"identity", None, None);
+        let gz = get(b"gzip", None, None);
+        let br = get(b"br", None, None);
+        let tags: Vec<String> = [&plain, &gz, &br]
+            .iter()
+            .map(|t| header(t, "etag").unwrap().to_owned())
+            .collect();
+        assert!(tags[0].starts_with('"') && tags[1].starts_with("W/\"") && tags[1].ends_with("-gz\""), "{tags:?}");
+        assert!(tags[2].ends_with("-br\""), "{tags:?}");
+        assert!(tags[0] != tags[1] && tags[1] != tags[2] && tags[0] != tags[2]);
+        let lm = header(&plain, "last-modified").unwrap().to_owned();
+        assert!(lm.ends_with(" GMT"), "{lm}");
+
+        let status = |t: &str| t.lines().next().unwrap().to_owned();
+        assert!(status(&get(b"br", Some(tags[2].as_bytes()), None)).contains("304"));
+        assert!(status(&get(b"br", Some(tags[2][2..].as_bytes()), None)).contains("304"));
+        let list = format!("\"zzz\", {} ,W/\"yyy\"", tags[2]);
+        assert!(status(&get(b"br", Some(list.as_bytes()), None)).contains("304"));
+        assert!(status(&get(b"br", Some(b"*"), None)).contains("304"));
+        assert!(status(&get(b"br", Some(tags[1].as_bytes()), None)).contains("200"));
+        assert!(status(&get(b"identity", Some(tags[2].as_bytes()), None)).contains("200"));
+        let substring = format!("\"x{}\"", tags[0].trim_matches('"'));
+        assert!(status(&get(b"identity", Some(substring.as_bytes()), None)).contains("200"));
+        assert!(status(&get(b"identity", None, Some(lm.as_bytes()))).contains("304"));
+        assert!(status(&get(b"identity", None, Some(b"Sat, 01 Jan 2000 00:00:00 GMT"))).contains("200"));
+        assert!(status(&get(b"identity", Some(b"\"nope\""), Some(lm.as_bytes()))).contains("200"));
+        let not_mod = get(b"br", Some(tags[2].as_bytes()), None);
+        assert_eq!(header(&not_mod, "etag"), Some(tags[2].as_str()));
+        assert_eq!(header(&not_mod, "last-modified"), Some(lm.as_str()));
     }
 
     #[test]
