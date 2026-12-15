@@ -14,7 +14,7 @@ brotli = "9.1.5"
 bytes = "1.12.2"
 flate2 = "1.1.11"
 httparse = "1.10.1"
-httpdate = "1.0.3"
+httpdate = "1.0.4"
 mime_guess = { version = "2.0.5", default-features = false }
 percent-encoding = "2.3.2"
 socket2 = { version = "0.6.7", features = ["all"] }
