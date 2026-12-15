@@ -208,7 +208,8 @@ Most sites need none of these. To use one, open the service file with `sudo nano
 | `CACHE_MEMORY` | ¼ of RAM | Memory for your files and their compressed copies, like `256M` or `1G`. Files that don't fit are read from disk |
 | `MAX_IN_MEMORY` | `2097152` (2 MB) | Files bigger than this many bytes are always read from disk |
 | `MAX_CONNECTIONS` | no limit | Connections served at once. Extra ones get `503 Service Unavailable` |
-| `KEEP_ALIVE` | `120` | Seconds an idle connection stays open |
+| `MAX_CONNECTIONS_PER_IP` | `0` (no limit) | Connections one address may hold at once. `0` means no limit. Extra ones get `503 Service Unavailable`. Behind Cloudflare every visitor arrives from Cloudflare's addresses, so a low value would limit all visitors together; connections from the same machine (127.0.0.1) are never limited |
+| `KEEP_ALIVE` | `120` | Seconds an idle connection stays open. A connection is also closed after 100,000 requests |
 
 ---
 

@@ -62,12 +62,12 @@ use std::{
     collections::HashMap,
     io::{self, IoSlice, Read, Write},
     mem::MaybeUninit,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-        Arc, LazyLock, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -95,13 +95,17 @@ const SPARE_BUFFERS: usize = 16;
 const NOTSENT_LOWAT: u32 = 16 * 1024;
 const FLUSH_AT: usize = 8 * 1024;
 const MAX_KEEPALIVE_REQUESTS: usize = 100_000;
+const DEFAULT_KEEP_ALIVE: u64 = 120;
+const DEFAULT_PER_IP: usize = 0;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const RETURN_MEMORY_EVERY: usize = 16 * 1024 * 1024;
 
 const TICK: Duration = Duration::from_millis(500);
 const HEAD_TICKS: u32 = (REQUEST_HEAD_TIMEOUT.as_millis() / TICK.as_millis()) as u32;
 static TICKS: AtomicU32 = AtomicU32::new(1);
-static KEEP_ALIVE_TICKS: AtomicU32 = AtomicU32::new(240);
+static KEEP_ALIVE_TICKS: AtomicU32 = AtomicU32::new((DEFAULT_KEEP_ALIVE * 1000 / 500) as u32);
+static PER_IP_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_PER_IP);
+static PER_IP: LazyLock<Mutex<HashMap<IpAddr, usize>>> = LazyLock::new(Default::default);
 
 fn now_tick() -> u32 {
     TICKS.load(Ordering::Relaxed)
@@ -188,9 +192,9 @@ impl Drop for HeadCharge {
     }
 }
 
-struct Counted;
+struct Counted(Option<IpAddr>);
 impl Counted {
-    fn try_new(max: Option<usize>) -> Option<Self> {
+    fn try_new(max: Option<usize>, peer: Option<IpAddr>) -> Option<Self> {
         loop {
             let n = OPEN_CONNECTIONS.load(Ordering::SeqCst);
             if max.is_some_and(|max| n >= max) {
@@ -202,7 +206,19 @@ impl Counted {
                 .is_ok()
             {
                 PEAK_SINCE_TRIM.fetch_max(next, Ordering::Relaxed);
-                return Some(Counted);
+                let limit = PER_IP_LIMIT.load(Ordering::Relaxed);
+                let Some(ip) = peer.filter(|ip| limit > 0 && !ip.is_loopback()) else {
+                    return Some(Counted(None));
+                };
+                let mut open = PER_IP.lock().unwrap_or_else(|e| e.into_inner());
+                let count = open.entry(ip).or_insert(0);
+                if *count >= limit {
+                    drop(open);
+                    OPEN_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+                    return None;
+                }
+                *count += 1;
+                return Some(Counted(Some(ip)));
             }
         }
     }
@@ -210,6 +226,15 @@ impl Counted {
 impl Drop for Counted {
     fn drop(&mut self) {
         OPEN_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+        if let Some(ip) = self.0 {
+            let mut open = PER_IP.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = open.get_mut(&ip) {
+                *count -= 1;
+                if *count == 0 {
+                    open.remove(&ip);
+                }
+            }
+        }
     }
 }
 
@@ -1819,14 +1844,16 @@ async fn accept(l: std::net::TcpListener, max_connections: Option<usize>) {
     };
     loop {
         match l.accept().await {
-            Ok((s, _)) => match Counted::try_new(max_connections) {
-                Some(counted) => {
-                    tokio::spawn(connection(s, counted));
+            Ok((s, peer)) => {
+                match Counted::try_new(max_connections, Some(peer.ip().to_canonical())) {
+                    Some(counted) => {
+                        tokio::spawn(connection(s, counted));
+                    }
+                    None => {
+                        let _ = s.try_write(OVERLOAD_RESPONSE);
+                    }
                 }
-                None => {
-                    let _ = s.try_write(OVERLOAD_RESPONSE);
-                }
-            },
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -1887,7 +1914,9 @@ fn main() {
     let _ = MODE.set(m);
     let root = env_str("ROOT", "/root/www");
     let port: u16 = env_num("PORT", 80);
-    let keep_alive = env_num("KEEP_ALIVE", 120u64).clamp(1, 365 * 24 * 3600);
+    let keep_alive = env_num("KEEP_ALIVE", DEFAULT_KEEP_ALIVE).clamp(1, 365 * 24 * 3600);
+    let per_ip = env_num("MAX_CONNECTIONS_PER_IP", DEFAULT_PER_IP);
+    PER_IP_LIMIT.store(per_ip, Ordering::Relaxed);
     let keep_alive_ticks = keep_alive * 1000 / TICK.as_millis() as u64;
     KEEP_ALIVE_TICKS.store(keep_alive_ticks as u32, Ordering::Relaxed);
     let max_in_memory = env_num("MAX_IN_MEMORY", DEFAULT_MAX_IN_MEMORY);
@@ -1941,7 +1970,8 @@ fn main() {
         std::process::exit(1);
     }
     println!(
-        "max in-memory file: {max_in_memory} bytes, max connections: {max_connections_label}, header timeout: {}s, keep-alive idle: {}s, write timeout: {}s, max requests per connection: {MAX_KEEPALIVE_REQUESTS}",
+        "max in-memory file: {max_in_memory} bytes, max connections: {max_connections_label}, per address: {}, header timeout: {}s, keep-alive idle: {}s, write timeout: {}s, max requests per connection: {MAX_KEEPALIVE_REQUESTS}",
+        if per_ip == 0 { "unlimited".to_owned() } else { per_ip.to_string() },
         REQUEST_HEAD_TIMEOUT.as_secs(),
         keep_alive,
         WRITE_TIMEOUT.as_secs(),
@@ -2498,6 +2528,32 @@ mod tests {
                 && !fingerprinted("index.html")
                 && !fingerprinted("a.1b2c.js")
         );
+    }
+
+    #[test]
+    fn one_address_cannot_hold_every_connection() {
+        PER_IP_LIMIT.store(2, Ordering::Relaxed);
+        let (a, b): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        let first = Counted::try_new(None, Some(a)).expect("first");
+        let second = Counted::try_new(None, Some(a)).expect("second");
+        assert!(
+            Counted::try_new(None, Some(a)).is_none(),
+            "third from one address"
+        );
+        assert!(
+            Counted::try_new(None, Some(b)).is_some(),
+            "another address is unaffected"
+        );
+        drop(first);
+        let again = Counted::try_new(None, Some(a)).expect("a slot is free again");
+        assert!(Counted::try_new(None, Some(a)).is_none());
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let held: Vec<_> = (0..5)
+            .map(|_| Counted::try_new(None, Some(local)).expect("loopback is exempt"))
+            .collect();
+        drop((second, again, held));
+        assert!(PER_IP.lock().unwrap().get(&a).is_none());
+        PER_IP_LIMIT.store(DEFAULT_PER_IP, Ordering::Relaxed);
     }
 
     #[test]
