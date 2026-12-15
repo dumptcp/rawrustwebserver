@@ -2,7 +2,7 @@
 
 A fast static file server written in Rust with no web framework ([Tokio](https://tokio.rs) and a hand-written HTTP/1.1 layer). It runs behind Cloudflare, which adds HTTPS for your visitors. Run one command, and your site is live.
 
-**Benchmark:** 715,813 requests per second (home page with Brotli, 256 connections). See [Benchmarks](#benchmarks).
+**Benchmark:** 160,891 requests per second on one processor core (home page with Brotli, 256 connections). See [Benchmarks](#benchmarks).
 
 ---
 
@@ -27,6 +27,7 @@ You should see a test page that says `It works`.
 - It works on Linux with Intel, AMD, or ARM processors. That means any Linux that uses systemd, which is nearly all of them: Ubuntu, Debian, Fedora, Rocky, Arch, and others. On one that doesn't, such as Alpine, it installs the program and tells you how to start it.
 - If a command says `sudo: command not found`, you are already root: run it without `sudo`.
 - If it says `curl: command not found`, run `sudo apt install -y curl` first.
+- Want your website in another folder? Name it when you install: `curl -fsSL https://raw.githubusercontent.com/dumptcp/rawrustwebserver/main/install.sh | sudo ROOT=/srv/mysite sh`.
 - The installer is a short script you can read first: [install.sh](install.sh). To build the program yourself instead, see [Build it yourself](#build-it-yourself).
 
 ---
@@ -186,6 +187,7 @@ sudo systemctl daemon-reload && sudo systemctl restart rawstatic
 - Fonts, scripts, analytics, and embeds such as YouTube work from any `https://` address. To make that stricter, edit `CONTENT_SECURITY_POLICY_VALUE` in `main.rs` and [build it yourself](#build-it-yourself).
 - Files over 2 MB are read from disk instead of memory. Video and audio still play and seek.
 - A big website? Startup uses every processor core to read and compress your files, so even thousands of pages load in a few seconds. The strongest compression is done afterwards, and only while the processor has nothing else to do.
+- Set this server up by hand with the older instructions? Run the command from Step 1 once. It keeps your website, your service file, and your settings, and it makes `sudo systemctl reload rawstatic` work.
 - Out of memory? Give it a smaller cache with `CACHE_MEMORY=128M`. See [Settings](#settings).
 - `port 80 is already in use`? Another web server has port 80. Stop it with `sudo systemctl disable --now nginx` (or `apache2`), then run `sudo systemctl restart rawstatic`.
 - No Cloudflare yet? Your site already answers at `http://` and your server's IP address. Cloudflare is what adds HTTPS.
@@ -201,7 +203,7 @@ Most sites need none of these. To use one, open the service file with `sudo nano
 | Setting | Default | What it does |
 |---|---|---|
 | `MODE` | `cache-all` | Which version runs. See [Pick a version](#pick-a-version) |
-| `ROOT` | `/root/www` | The folder with your website. The installer sets this for you |
+| `ROOT` | `/root/www` | The folder with your website. The installer sets this for you. To move your website, change the `ROOT` line in the service file |
 | `PORT` | `80` | The port it listens on. Ports under 1024 need root |
 | `CACHE_MEMORY` | ¼ of RAM | Memory for your files and their compressed copies, like `256M` or `1G`. Files that don't fit are read from disk |
 | `MAX_IN_MEMORY` | `2097152` (2 MB) | Files bigger than this many bytes are always read from disk |
@@ -242,7 +244,7 @@ The finished program is `target/release/rawstatic`. To try it without root on an
 ROOT=/path/to/your/site PORT=8080 ./target/release/rawstatic
 ```
 
-It's ready when it prints `listening on`, for example `listening on [::]:8080 with 4 per-core workers`. A build acting strange? Run `cargo clean` in the folder, then build again. The server also builds on macOS and Windows for testing, but `install.sh` and `cloudflare.conf` are for Linux only.
+It's ready when it prints a line that starts with `listening on`. After you change the website, run `kill -USR1 $(pidof rawstatic)` in a second window to make it read the files again. A build acting strange? Run `cargo clean` in the folder, then build again. The server also builds on macOS and Windows for testing, but `install.sh` and `cloudflare.conf` are for Linux only.
 
 ---
 
