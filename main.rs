@@ -77,12 +77,7 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::{
-    io::AsyncReadExt,
-    net::{TcpListener, TcpStream},
-    sync::watch,
-    time::timeout,
-};
+use tokio::{io::AsyncReadExt, net::TcpStream, sync::watch, time::timeout};
 
 const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1872,28 +1867,76 @@ fn worker_count() -> usize {
 
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
 
-async fn accept(l: std::net::TcpListener, max_connections: Option<usize>) {
-    let Ok(l) = TcpListener::from_std(l) else {
-        return;
-    };
-    loop {
-        match l.accept().await {
+struct Worker {
+    handle: tokio::runtime::Handle,
+    load: Arc<AtomicUsize>,
+}
+
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn least_loaded<'a>(workers: &'a [Worker], turn: &mut usize) -> &'a Worker {
+    let n = workers.len();
+    *turn = turn.wrapping_add(1);
+    (0..n)
+        .map(|i| &workers[(*turn + i) % n])
+        .min_by_key(|w| w.load.load(Ordering::Relaxed))
+        .expect("at least one worker")
+}
+
+fn wait_for_connection(l: &std::net::TcpListener) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd {
+            fd: l.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut fd, 1, 100) };
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = l;
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn accept(l: std::net::TcpListener, max_connections: Option<usize>, workers: Vec<Worker>) {
+    let mut turn = 0;
+    while !SHUTTING_DOWN.load(Ordering::Relaxed) {
+        match l.accept() {
             Ok((s, peer)) => {
+                let _ = s.set_nonblocking(true);
                 match Counted::try_new(max_connections, Some(peer.ip().to_canonical())) {
                     Some(counted) => {
-                        tokio::spawn(connection(s, counted));
+                        let w = least_loaded(&workers, &mut turn);
+                        w.load.fetch_add(1, Ordering::Relaxed);
+                        let slot = Slot(Arc::clone(&w.load));
+                        w.handle.spawn(async move {
+                            let _slot = slot;
+                            if let Ok(s) = TcpStream::from_std(s) {
+                                connection(s, counted).await;
+                            }
+                        });
                     }
                     None => {
-                        let _ = s.try_write(OVERLOAD_RESPONSE);
+                        let _ = (&s).write(OVERLOAD_RESPONSE);
                     }
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_for_connection(&l),
             Err(e)
                 if matches!(
                     e.kind(),
                     io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
                 ) => {}
-            Err(_) => tokio::time::sleep(ACCEPT_BACKOFF).await,
+            Err(_) => thread::sleep(ACCEPT_BACKOFF),
         }
     }
 }
@@ -1990,12 +2033,10 @@ fn main() {
     if let Err(e) = probe(addr) {
         die_listen(port, &e);
     }
-    let listeners: Vec<std::net::TcpListener> = (0..n)
-        .map(|_| match listener(addr) {
-            Ok(l) => l,
-            Err(e) => die_listen(port, &e),
-        })
-        .collect();
+    let listener = match listener(addr) {
+        Ok(l) => l,
+        Err(e) => die_listen(port, &e),
+    };
 
     if !refresh("loaded", &root, max_in_memory, cache_memory) {
         eprintln!(
@@ -2011,32 +2052,40 @@ fn main() {
         keep_alive,
         WRITE_TIMEOUT.as_secs(),
     );
-    println!("listening on {addr} with {n} per-core workers");
+    println!(
+        "listening on {addr} with {n} per-core workers, new connections go to the least busy one"
+    );
 
     let mut stop_txs = Vec::with_capacity(n);
-    let threads: Vec<_> = listeners
-        .into_iter()
-        .map(|listener| {
-            let (stop_tx, mut stop) = watch::channel(false);
-            stop_txs.push(stop_tx);
-            thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                rt.block_on(async move {
-                    tokio::select! {
-                        _ = accept(listener, max_connections) => {}
-                        _ = stop.changed() => {}
-                    }
-                    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-                    while BUSY.get() > 0 && Instant::now() < deadline {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                });
-            })
-        })
-        .collect();
+    let mut workers = Vec::with_capacity(n);
+    let mut threads = Vec::with_capacity(n + 1);
+    for _ in 0..n {
+        let (stop_tx, mut stop) = watch::channel(false);
+        stop_txs.push(stop_tx);
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        threads.push(thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = handle_tx.send(rt.handle().clone());
+            rt.block_on(async move {
+                let _ = stop.changed().await;
+                let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+                while BUSY.get() > 0 && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        }));
+        workers.push(Worker {
+            handle: handle_rx.recv().expect("worker runtime"),
+            load: Arc::new(AtomicUsize::new(0)),
+        });
+    }
+    threads.push(thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        accept(listener, max_connections, workers);
+    }));
 
     let (reload, reloads) = std::sync::mpsc::channel::<()>();
     thread::spawn(move || {
@@ -2432,13 +2481,24 @@ mod tests {
         SITE.store(Arc::new(files));
         let l = listener("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = l.local_addr().unwrap();
-        thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(accept(l, None));
-        });
+        let workers: Vec<Worker> = (0..2)
+            .map(|_| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    tx.send(rt.handle().clone()).unwrap();
+                    rt.block_on(std::future::pending::<()>());
+                });
+                Worker {
+                    handle: rx.recv().unwrap(),
+                    load: Arc::new(AtomicUsize::new(0)),
+                }
+            })
+            .collect();
+        thread::spawn(move || accept(l, None, workers));
         let mut c = std::net::TcpStream::connect(addr).unwrap();
         c.write_all(
             b"GET / HTTP/1.1\r\nHost: x\r\n\r\n\
@@ -2619,6 +2679,31 @@ mod tests {
             tail.contains("content-security-policy: default-src 'self'; "),
             "{tail}"
         );
+    }
+
+    #[test]
+    fn new_connections_go_to_the_least_busy_worker() {
+        let make = |load: usize| Worker {
+            handle: tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .handle()
+                .clone(),
+            load: Arc::new(AtomicUsize::new(load)),
+        };
+        let workers = vec![make(3), make(1), make(1), make(5)];
+        let mut turn = 0;
+        let mut seen = [0usize; 4];
+        for _ in 0..8 {
+            let w = least_loaded(&workers, &mut turn);
+            let i = workers
+                .iter()
+                .position(|x| Arc::ptr_eq(&x.load, &w.load))
+                .unwrap();
+            seen[i] += 1;
+        }
+        assert_eq!(seen[0] + seen[3], 0, "busier workers are skipped: {seen:?}");
+        assert!(seen[1] > 0 && seen[2] > 0, "ties are shared: {seen:?}");
     }
 
     #[test]
