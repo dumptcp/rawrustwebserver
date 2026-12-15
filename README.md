@@ -252,15 +252,15 @@ Requests per second for each server running `cache-all`, on the same machine (hi
 
 | Test | rawrust (this server) | [actix](https://github.com/dumptcp/rustwebserver) | [golang](https://github.com/dumptcp/golangwebserver) |
 |---|---:|---:|---:|
-| Home page with Brotli, 256 connections | **715,813** | 599,974 | 508,184 |
-| Home page uncompressed, 256 connections | **472,350** | 459,861 | 429,407 |
-| Home page with Brotli, 4,096 connections | **386,559** | 366,650 | 371,058 |
+| Home page with Brotli, 256 connections | **160,891** | 107,159 | 85,691 |
+| Home page uncompressed, 256 connections | **158,783** | 104,995 | 84,257 |
+| Home page with Brotli, 4,096 connections | **134,575** | 87,960 | 72,944 |
 
-- **Response time** (home page with Brotli, 256 connections): half of all responses came back within 0.31 ms (rawrust), 0.40 ms (actix), and 0.40 ms (golang), and 99% within 0.50, 0.76, and 1.79 ms.
-- **Memory:** 8.4, 11.3, and 17.8 MB at 256 connections, and 24.1, 78.6, and 44.0 MB at 4,096 connections.
+- **Response time** (home page with Brotli, 256 connections): half of all responses came back within 1.57 ms (rawrust), 2.37 ms (actix), and 2.96 ms (golang), and 99% within 2.83, 3.95, and 4.92 ms.
+- **Memory:** 5.1, 9.5, and 15.6 MB at 256 connections, and 10.7, 77.7, and 37.4 MB at 4,096 connections.
 - actix is the same kind of server built on [Actix Web](https://actix.rs), and golang is the [Go version](https://github.com/dumptcp/golangwebserver).
 
-**How it was measured:** on Nov 24, 2026, on one dedicated server (Intel Xeon E-2388G, 8 cores / 16 threads, 62 GiB RAM, Ubuntu 26.04.1). Each web server ran alone on 4 cores / 8 threads with no logging, serving the same 7-file site over 127.0.0.1, and the load tool ([oha](https://github.com/hatoo/oha) 1.17.0) ran on the other 4 cores / 8 threads. The home page is 13,976 bytes, or 3,128 bytes with Brotli. Each 256-connection number is the median of three 10-second runs after a 3-second warm-up. The 4,096-connection numbers come from one 10-second run. Your numbers will differ: a real server has a network and Cloudflare in between.
+**How it was measured:** on Dec 15, 2026, on one cloud virtual machine (Intel Xeon at 2.1 GHz, 4 cores, 15 GiB RAM, Ubuntu 24.04). Each web server ran alone on 1 core with no logging, serving the same 7-file site over 127.0.0.1, and the load tool ([oha](https://github.com/hatoo/oha) 1.17.0) ran on the other 3 cores. The programs were the ones the installer downloads. The home page is 14,058 bytes, or 3,031 bytes with Brotli. Each 256-connection number is the median of three 10-second runs after a 3-second warm-up. The 4,096-connection numbers come from one 10-second run. Your numbers will differ: a server with more cores answers more, and a real server has a network and Cloudflare in between.
 
 ---
 
