@@ -893,7 +893,7 @@ fn load_file(
             (Bytes::new(), Some(path.to_path_buf()), hash)
         }
     };
-    let etag = format!("\"{:016x}\"", etag_hash);
+    let etag = format!("\"{etag_hash:016x}\"");
     let same =
         |old: &&Arc<File>| old.etag == etag && old.disk_path.is_some() == disk_path.is_some();
     if let Some(old) = old.filter(same) {
@@ -2601,7 +2601,7 @@ mod tests {
         assert_eq!(cc("/style.css", None).1, asset);
         assert_eq!(cc("/style.css?v=2", None).1, asset);
         assert_eq!(cc("/style.css?v=", None).1, asset);
-        assert_eq!(cc(&format!("/style.css?v={}x", token), None).1, asset);
+        assert_eq!(cc(&format!("/style.css?v={token}x"), None).1, asset);
         assert_eq!(cc(&format!("/style.css?v={token}"), None).1, immutable);
         assert_eq!(cc(&format!("/style.css?a=1&v={token}"), None).1, immutable);
         let (status, cache) = cc(
