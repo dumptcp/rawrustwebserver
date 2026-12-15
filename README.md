@@ -157,20 +157,20 @@ sudo systemctl daemon-reload && sudo systemctl restart rawstatic
 
 | MODE | Compression | HTML cache | Asset cache | Best for |
 |---|---|---|---|---|
-| `cache-all` | ✅ Yes | 5 minutes | 1 year | **Recommended.** Most sites |
-| `cache-1-minute` | ✅ Yes | 1 minute | 1 year | Blogs and news, pages that change daily |
-| `cache-assets-only` | ✅ Yes | Checked every visit | 1 year | Pages that must always be fresh |
+| `cache-all` | ✅ Yes | 5 minutes | 1 hour, or 1 year for versioned links | **Recommended.** Most sites |
+| `cache-1-minute` | ✅ Yes | 1 minute | 1 hour, or 1 year for versioned links | Blogs and news, pages that change daily |
+| `cache-assets-only` | ✅ Yes | Checked every visit | 1 hour, or 1 year for versioned links | Pages that must always be fresh |
 | `no-cache+compression` | ✅ Yes | None | None | Testing, with compression |
 | `no-cache` | ❌ No | None | None | Testing and debugging |
-| `cache-all-no-compression` | ❌ No | 5 minutes | 1 year | Let Cloudflare compress, less CPU |
-| `cache-1-minute-no-compression` | ❌ No | 1 minute | 1 year | Frequent edits, less CPU |
-| `cache-assets-only-no-compression` | ❌ No | Checked every visit | 1 year | Always-fresh pages, less CPU |
+| `cache-all-no-compression` | ❌ No | 5 minutes | 1 hour, or 1 year for versioned links | Let Cloudflare compress, less CPU |
+| `cache-1-minute-no-compression` | ❌ No | 1 minute | 1 hour, or 1 year for versioned links | Frequent edits, less CPU |
+| `cache-assets-only-no-compression` | ❌ No | Checked every visit | 1 hour, or 1 year for versioned links | Always-fresh pages, less CPU |
 
 **Legend:**
 - **Compression ✅** = the server keeps Brotli and gzip copies of your text files (HTML, CSS, JavaScript, JSON, SVG) and sends each visitor the smallest one their browser can read. Every browser can read gzip. Pictures, video, and zip files are sent as they are.
 - **Compression ❌** = every file is sent as it is, and Cloudflare compresses text for your visitors. Startup uses less CPU.
 - **HTML cache** = how long browsers keep your pages. `cache-all` also lets an old page show for one more minute while the new one loads, or for up to a day if your server is down.
-- **Asset cache** = how long browsers keep pictures, CSS, JavaScript, and fonts.
+- **Asset cache** = how long browsers keep pictures, CSS, JavaScript, and fonts: 1 hour, and they ask the server again after that (a quick `304 Not Modified` when nothing changed). A link that carries the file's version, such as `style.css?v=<version>`, or a file name with a build hash in it, such as `app.3f2a9c1b.js`, is kept for 1 year. The version is the file's ETag without the quotes (look at the `etag` header). A link with any other `?v=` value keeps the 1 hour.
 - **Checked every visit** = the browser asks each time, and the server answers with a quick `304 Not Modified` when nothing changed.
 - **Video and audio** = every version supports seeking, which Safari on iPhone, iPad, and Mac needs to play them.
 
@@ -180,7 +180,7 @@ sudo systemctl daemon-reload && sudo systemctl restart rawstatic
 
 - This is a **static** server. It serves HTML, CSS, JS, images, video, and other files. It does **not** run PHP, Python, or other server-side code. A form that sends data to it gets `405 Method Not Allowed`.
 - Files are read at startup and on every reload. After changing anything in your website folder, run `sudo systemctl reload rawstatic`. For a moment, a reload needs memory for the changed files twice.
-- Changed a CSS file, script, or picture, but visitors still see the old one? Those are kept for a year. Give the file a new name (or link to `style.css?v=2`), and purge Cloudflare (Caching → Configuration → Purge Everything).
+- Changed a CSS file, script, or picture, but visitors still see the old one? They are kept for an hour (a year for versioned links). Link to the new version (`style.css?v=<new etag>`) or give the file a new name, and purge Cloudflare (Caching → Configuration → Purge Everything) if you don't want to wait.
 - `/about` and `/about/` both open `about/index.html`.
 - For your own "page not found" page, put a `404.html` in your website folder. Start the links inside it with `/` (for example `/style.css`).
 - Names that start with a dot (`.env`, `.git`) are never served. The `.well-known` folder is.

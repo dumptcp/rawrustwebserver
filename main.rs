@@ -2,6 +2,7 @@ const FIVE_MINUTES: &str = "public, max-age=300, stale-while-revalidate=60, stal
 const ONE_MINUTE: &str = "public, max-age=60";
 const EVERY_VISIT: &str = "no-cache, must-revalidate";
 const NEVER: &str = "no-store, no-cache, must-revalidate, max-age=0";
+const ONE_HOUR: &str = "public, max-age=3600";
 const ONE_YEAR: &str = "public, max-age=31536000, immutable";
 
 const MODES: [(&str, &str, bool); 8] = [
@@ -20,6 +21,7 @@ struct Mode {
     etags: bool,
     page_cc: String,
     asset_cc: String,
+    immutable_cc: String,
     redirect_cc: String,
     error_cc: String,
 }
@@ -27,18 +29,19 @@ struct Mode {
 impl Mode {
     fn named(name: &str) -> Option<Mode> {
         let &(_, pages, compression) = MODES.iter().find(|m| m.0 == name)?;
-        let (kept, errors) = if pages == NEVER {
-            (NEVER, NEVER)
+        let (assets, kept, redirects, errors) = if pages == NEVER {
+            (NEVER, NEVER, NEVER, NEVER)
         } else {
-            (ONE_YEAR, "no-store")
+            (ONE_HOUR, ONE_YEAR, ONE_HOUR, "no-store")
         };
         let suffix = if compression { ", no-transform" } else { "" };
         Some(Mode {
             compression,
             etags: pages != NEVER,
             page_cc: format!("{pages}{suffix}"),
-            asset_cc: format!("{kept}{suffix}"),
-            redirect_cc: format!("{kept}{suffix}"),
+            asset_cc: format!("{assets}{suffix}"),
+            immutable_cc: format!("{kept}{suffix}"),
+            redirect_cc: format!("{redirects}{suffix}"),
             error_cc: if pages == NEVER {
                 format!("{errors}{suffix}")
             } else {
@@ -552,12 +555,49 @@ struct Variant {
     head: Bytes,
     etag: String,
     not_modified: Bytes,
+    head_imm: Option<Bytes>,
+    not_modified_imm: Option<Bytes>,
+}
+
+impl Variant {
+    fn head(&self, imm: bool) -> &Bytes {
+        self.head_imm.as_ref().filter(|_| imm).unwrap_or(&self.head)
+    }
+    fn not_modified(&self, imm: bool) -> &Bytes {
+        self.not_modified_imm
+            .as_ref()
+            .filter(|_| imm)
+            .unwrap_or(&self.not_modified)
+    }
+}
+
+fn wants_version(query: &str, etag: &str) -> bool {
+    let token = etag.trim_matches('"');
+    query
+        .split('&')
+        .any(|p| p.strip_prefix("v=") == Some(token))
+}
+
+fn fingerprinted(lower: &str) -> bool {
+    let name = lower.rsplit('/').next().unwrap_or(lower);
+    let Some((stem, _)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let Some(at) = stem.rfind(['.', '-', '_']) else {
+        return false;
+    };
+    let token = &stem[at + 1..];
+    (8..=64).contains(&token.len())
+        && token.bytes().all(|b| b.is_ascii_hexdigit())
+        && token.bytes().any(|b| b.is_ascii_digit())
+        && token.bytes().any(|b| matches!(b, b'a'..=b'f'))
 }
 type PickTable = [Variant; 3];
 
 struct File {
     ctype: String,
     cc: String,
+    imm_cc: Option<String>,
     etag: String,
     body: Bytes,
     disk_path: Option<PathBuf>,
@@ -606,7 +646,11 @@ fn status_line(h: &mut Vec<u8>, status: &str) {
 
 fn variant_etag(etag: &str, enc: Option<&str>) -> String {
     match enc {
-        Some(enc) => format!("W/{}-{}\"", etag.trim_end_matches('"'), if enc == "br" { "br" } else { "gz" }),
+        Some(enc) => format!(
+            "W/{}-{}\"",
+            etag.trim_end_matches('"'),
+            if enc == "br" { "br" } else { "gz" }
+        ),
         None => etag.to_owned(),
     }
 }
@@ -632,7 +676,13 @@ fn not_modified_since(ims: &[u8], modified: u64) -> bool {
         .is_some_and(|t| modified <= t.as_secs())
 }
 
-fn file_headers(h: &mut Vec<u8>, f: &File, enc: Option<&str>, content_range: Option<&str>) {
+fn file_headers(
+    h: &mut Vec<u8>,
+    f: &File,
+    enc: Option<&str>,
+    content_range: Option<&str>,
+    cc: &str,
+) {
     if f.is_404_page {
         push_header(h, "cache-control", &mode().error_cc);
         if mode().compression {
@@ -649,7 +699,7 @@ fn file_headers(h: &mut Vec<u8>, f: &File, enc: Option<&str>, content_range: Opt
             push_header(h, "etag", &variant_etag(&f.etag, enc));
             push_header(h, "last-modified", &f.last_modified);
         }
-        push_header(h, "cache-control", &f.cc);
+        push_header(h, "cache-control", cc);
         if mode().compression {
             push_header(h, "vary", "Accept-Encoding");
         }
@@ -673,27 +723,35 @@ fn file_tail() -> &'static [u8] {
 }
 
 fn build_variant(f: &File, body: Bytes, enc: Option<&'static str>) -> Variant {
-    let mut h = Vec::with_capacity(256);
-    let code = if f.is_404_page { NOT_FOUND } else { OK };
-    status_line(&mut h, code);
-    push_header(&mut h, "content-length", &body.len().to_string());
-    file_headers(&mut h, f, enc, None);
     let etag = variant_etag(&f.etag, enc);
-    let mut nm = Vec::with_capacity(256);
-    status_line(&mut nm, NOT_MODIFIED);
-    push_header(&mut nm, "etag", &etag);
-    push_header(&mut nm, "last-modified", &f.last_modified);
-    push_header(&mut nm, "cache-control", &f.cc);
-    if mode().compression {
-        push_header(&mut nm, "vary", "Accept-Encoding");
-    }
-    nm.extend_from_slice(b"date: ");
+    let head_for = |cc: &str| {
+        let mut h = Vec::with_capacity(256);
+        let code = if f.is_404_page { NOT_FOUND } else { OK };
+        status_line(&mut h, code);
+        push_header(&mut h, "content-length", &body.len().to_string());
+        file_headers(&mut h, f, enc, None, cc);
+        Bytes::from(h.into_boxed_slice())
+    };
+    let not_modified_for = |cc: &str| {
+        let mut nm = Vec::with_capacity(256);
+        status_line(&mut nm, NOT_MODIFIED);
+        push_header(&mut nm, "etag", &etag);
+        push_header(&mut nm, "last-modified", &f.last_modified);
+        push_header(&mut nm, "cache-control", cc);
+        if mode().compression {
+            push_header(&mut nm, "vary", "Accept-Encoding");
+        }
+        nm.extend_from_slice(b"date: ");
+        Bytes::from(nm.into_boxed_slice())
+    };
     Variant {
+        head: head_for(&f.cc),
+        not_modified: not_modified_for(&f.cc),
+        head_imm: f.imm_cc.as_deref().map(head_for),
+        not_modified_imm: f.imm_cc.as_deref().map(not_modified_for),
         body,
         enc,
-        head: Bytes::from(h.into_boxed_slice()),
-        etag,
-        not_modified: Bytes::from(nm.into_boxed_slice()),
+        etag: etag.clone(),
     }
 }
 
@@ -734,15 +792,22 @@ fn load_file(
 ) -> Option<Arc<File>> {
     let ctype = content_type(rel);
     let lower = rel.to_ascii_lowercase();
-    let base = if lower.ends_with(".html") || lower.ends_with(".htm") {
-        &mode().page_cc
-    } else {
-        &mode().asset_cc
+    let is_page = lower.ends_with(".html") || lower.ends_with(".htm");
+    let tagged = |cc: &str| {
+        if !mode().compression && !compressible(&ctype) {
+            format!("{cc}, no-transform")
+        } else {
+            cc.to_owned()
+        }
     };
-    let cc = if !mode().compression && !compressible(&ctype) {
-        format!("{base}, no-transform")
+    let (cc, imm_cc) = if is_page {
+        (tagged(&mode().page_cc), None)
+    } else if mode().etags && fingerprinted(&lower) {
+        (tagged(&mode().immutable_cc), None)
+    } else if mode().etags {
+        (tagged(&mode().asset_cc), Some(tagged(&mode().immutable_cc)))
     } else {
-        base.clone()
+        (tagged(&mode().asset_cc), None)
     };
     let reserve = |n: usize| {
         if n > cache_memory {
@@ -797,6 +862,7 @@ fn load_file(
     let f = File {
         ctype,
         cc,
+        imm_cc,
         etag,
         body,
         disk_path,
@@ -863,6 +929,7 @@ fn load(root: &Path, max_in_memory: usize, cache_memory: usize, old: &Files) -> 
         let page = File {
             ctype: f.ctype.clone(),
             cc: f.cc.clone(),
+            imm_cc: None,
             etag: f.etag.clone(),
             body: f.body.clone(),
             disk_path: f.disk_path.clone(),
@@ -1187,8 +1254,8 @@ fn plain(out: &mut Vec<u8>, status: &str, cc: &str, extra: &[(&str, &str)], head
     dynamic(out, status, &h, &status.as_bytes()[4..], head);
 }
 
-fn send_variant(out: &mut Vec<u8>, v: &Variant, head: bool) -> Option<Bytes> {
-    out.extend_from_slice(&v.head);
+fn send_variant(out: &mut Vec<u8>, v: &Variant, head: bool, imm: bool) -> Option<Bytes> {
+    out.extend_from_slice(v.head(imm));
     out.extend_from_slice(file_tail());
     push_date_end(out);
     if head || v.body.is_empty() {
@@ -1282,7 +1349,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
             return redirect(out, redirect_target(&format!("{p}/")));
         }
         return match files.get(NOT_FOUND_KEY) {
-            Some(page) => send_file(out, page, q, head, keep),
+            Some(page) => send_file(out, page, q, head, keep, false),
             None => {
                 plain(out, NOT_FOUND, &mode().error_cc, &[], head);
                 done(keep)
@@ -1290,6 +1357,7 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
         };
     };
 
+    let imm = f.imm_cc.is_some() && wants_version(query, &f.etag);
     if mode().etags {
         let table = f.pick.load();
         let v = &table[accept_mask(q.accept_encoding)];
@@ -1300,15 +1368,22 @@ fn handle(files: &Files, q: &Req, out: &mut Vec<u8>) -> Reply {
                 .is_some_and(|ims| not_modified_since(ims, f.modified)),
         };
         if fresh {
-            out.extend_from_slice(&v.not_modified);
+            out.extend_from_slice(v.not_modified(imm));
             push_date_end(out);
             return done(keep);
         }
     }
-    send_file(out, f, q, head, keep)
+    send_file(out, f, q, head, keep, imm)
 }
 
-fn send_file(out: &mut Vec<u8>, f: &Arc<File>, q: &Req, head: bool, keep: bool) -> Reply {
+fn send_file(
+    out: &mut Vec<u8>,
+    f: &Arc<File>,
+    q: &Req,
+    head: bool,
+    keep: bool,
+    imm: bool,
+) -> Reply {
     let table = f.pick.load();
     let v = &table[accept_mask(q.accept_encoding)];
     let mut reply = Reply {
@@ -1320,12 +1395,10 @@ fn send_file(out: &mut Vec<u8>, f: &Arc<File>, q: &Req, head: bool, keep: bool) 
     } else {
         v.body.len()
     };
-    let current = q
-        .if_range
-        .is_none_or(|ir| {
-            ir.is_empty()
-                || (mode().etags && (ir == f.etag.as_bytes() || ir == f.last_modified.as_bytes()))
-        });
+    let current = q.if_range.is_none_or(|ir| {
+        ir.is_empty()
+            || (mode().etags && (ir == f.etag.as_bytes() || ir == f.last_modified.as_bytes()))
+    });
     let range = q
         .range
         .filter(|_| f.ranges && current && !head && !f.is_404_page)
@@ -1333,7 +1406,7 @@ fn send_file(out: &mut Vec<u8>, f: &Arc<File>, q: &Req, head: bool, keep: bool) 
         .map_or(ByteRange::Ignore, |r| parse_range(r, size));
     let (start, end, status, content_range) = match range {
         ByteRange::Ignore if f.disk_path.is_none() => {
-            reply.big_body = send_variant(out, v, head);
+            reply.big_body = send_variant(out, v, head, imm);
             return reply;
         }
         ByteRange::Ignore if f.is_404_page => (0, size, NOT_FOUND, None),
@@ -1361,7 +1434,8 @@ fn send_file(out: &mut Vec<u8>, f: &Arc<File>, q: &Req, head: bool, keep: bool) 
     };
     status_line(out, status);
     push_header(out, "content-length", &(end - start).to_string());
-    file_headers(out, f, v.enc, content_range.as_deref());
+    let cc = f.imm_cc.as_deref().filter(|_| imm).unwrap_or(&f.cc);
+    file_headers(out, f, v.enc, content_range.as_deref(), cc);
     out.extend_from_slice(file_tail());
     push_date_end(out);
     if !head && end > start {
@@ -2073,6 +2147,7 @@ mod tests {
     #[test]
     fn modes_match_the_old_folders() {
         let year = "public, max-age=31536000, immutable";
+        let hour = "public, max-age=3600";
         let never = "no-store, no-cache, must-revalidate, max-age=0";
         let five = "public, max-age=300, stale-while-revalidate=60, stale-if-error=86400";
         let nt = ", no-transform";
@@ -2082,7 +2157,7 @@ mod tests {
                 true,
                 true,
                 format!("{five}{nt}"),
-                format!("{year}{nt}"),
+                format!("{hour}{nt}"),
                 "no-store".to_owned(),
             ),
             (
@@ -2090,7 +2165,7 @@ mod tests {
                 true,
                 true,
                 format!("public, max-age=60{nt}"),
-                format!("{year}{nt}"),
+                format!("{hour}{nt}"),
                 "no-store".to_owned(),
             ),
             (
@@ -2098,7 +2173,7 @@ mod tests {
                 true,
                 true,
                 format!("no-cache, must-revalidate{nt}"),
-                format!("{year}{nt}"),
+                format!("{hour}{nt}"),
                 "no-store".to_owned(),
             ),
             (
@@ -2114,7 +2189,7 @@ mod tests {
                 false,
                 true,
                 five.to_owned(),
-                year.to_owned(),
+                hour.to_owned(),
                 "no-store".to_owned(),
             ),
             (
@@ -2122,7 +2197,7 @@ mod tests {
                 false,
                 true,
                 "public, max-age=60".to_owned(),
-                year.to_owned(),
+                hour.to_owned(),
                 "no-store".to_owned(),
             ),
             (
@@ -2130,7 +2205,7 @@ mod tests {
                 false,
                 true,
                 "no-cache, must-revalidate".to_owned(),
-                year.to_owned(),
+                hour.to_owned(),
                 "no-store".to_owned(),
             ),
             (
@@ -2148,6 +2223,17 @@ mod tests {
             assert_eq!(m.page_cc, page, "{name}");
             assert_eq!(m.asset_cc, asset, "{name}");
             assert_eq!(m.redirect_cc, asset, "{name}");
+            let top = if name.starts_with("no-cache") {
+                never
+            } else {
+                year
+            };
+            let immutable = if m.compression {
+                format!("{top}{nt}")
+            } else {
+                top.to_owned()
+            };
+            assert_eq!(m.immutable_cc, immutable, "{name}");
             assert_eq!(m.error_cc, error, "{name}");
         }
         assert!(Mode::named("cache-everything").is_none());
@@ -2330,7 +2416,10 @@ mod tests {
             .iter()
             .map(|t| header(t, "etag").unwrap().to_owned())
             .collect();
-        assert!(tags[0].starts_with('"') && tags[1].starts_with("W/\"") && tags[1].ends_with("-gz\""), "{tags:?}");
+        assert!(
+            tags[0].starts_with('"') && tags[1].starts_with("W/\"") && tags[1].ends_with("-gz\""),
+            "{tags:?}"
+        );
         assert!(tags[2].ends_with("-br\""), "{tags:?}");
         assert!(tags[0] != tags[1] && tags[1] != tags[2] && tags[0] != tags[2]);
         let lm = header(&plain, "last-modified").unwrap().to_owned();
@@ -2338,7 +2427,7 @@ mod tests {
 
         let status = |t: &str| t.lines().next().unwrap().to_owned();
         assert!(status(&get(b"br", Some(tags[2].as_bytes()), None)).contains("304"));
-        assert!(status(&get(b"br", Some(tags[2][2..].as_bytes()), None)).contains("304"));
+        assert!(status(&get(b"br", Some(&tags[2].as_bytes()[2..]), None)).contains("304"));
         let list = format!("\"zzz\", {} ,W/\"yyy\"", tags[2]);
         assert!(status(&get(b"br", Some(list.as_bytes()), None)).contains("304"));
         assert!(status(&get(b"br", Some(b"*"), None)).contains("304"));
@@ -2347,11 +2436,68 @@ mod tests {
         let substring = format!("\"x{}\"", tags[0].trim_matches('"'));
         assert!(status(&get(b"identity", Some(substring.as_bytes()), None)).contains("200"));
         assert!(status(&get(b"identity", None, Some(lm.as_bytes()))).contains("304"));
-        assert!(status(&get(b"identity", None, Some(b"Sat, 01 Jan 2000 00:00:00 GMT"))).contains("200"));
+        assert!(status(&get(
+            b"identity",
+            None,
+            Some(b"Sat, 01 Jan 2000 00:00:00 GMT")
+        ))
+        .contains("200"));
         assert!(status(&get(b"identity", Some(b"\"nope\""), Some(lm.as_bytes()))).contains("200"));
         let not_mod = get(b"br", Some(tags[2].as_bytes()), None);
         assert_eq!(header(&not_mod, "etag"), Some(tags[2].as_str()));
         assert_eq!(header(&not_mod, "last-modified"), Some(lm.as_str()));
+    }
+
+    #[test]
+    fn immutable_only_when_the_version_matches_the_content() {
+        let m = cache_all();
+        let tmp = Tmp::new("immutable");
+        std::fs::write(tmp.0.join("style.css"), b"body{color:red}").unwrap();
+        std::fs::write(tmp.0.join("app.3f2a9c1b.js"), b"console.log(1)").unwrap();
+        std::fs::write(tmp.0.join("report-20201212.txt"), b"plain").unwrap();
+        std::fs::write(tmp.0.join("index.html"), b"<p>hi</p>").unwrap();
+        let (files, _) = load(&tmp.0, DEFAULT_MAX_IN_MEMORY, usize::MAX, &Files::default());
+        let cc = |target: &str, inm: Option<&[u8]>| {
+            let mut q = req("GET", target, b"identity");
+            q.if_none_match = inm;
+            let mut out = Vec::new();
+            handle(&files, &q, &mut out);
+            let text = String::from_utf8_lossy(&out).into_owned();
+            (
+                text.lines().next().unwrap().to_owned(),
+                header(&text, "cache-control").map(str::to_owned),
+            )
+        };
+        let token = files["style.css"].etag.trim_matches('"').to_owned();
+        let asset = Some(m.asset_cc.clone());
+        let immutable = Some(m.immutable_cc.clone());
+        assert_eq!(cc("/style.css", None).1, asset);
+        assert_eq!(cc("/style.css?v=2", None).1, asset);
+        assert_eq!(cc("/style.css?v=", None).1, asset);
+        assert_eq!(cc(&format!("/style.css?v={}x", token), None).1, asset);
+        assert_eq!(cc(&format!("/style.css?v={token}"), None).1, immutable);
+        assert_eq!(cc(&format!("/style.css?a=1&v={token}"), None).1, immutable);
+        let (status, cache) = cc(
+            &format!("/style.css?v={token}"),
+            Some(files["style.css"].etag.as_bytes()),
+        );
+        assert!(status.contains("304"), "{status}");
+        assert_eq!(cache, immutable);
+        assert_eq!(
+            cc("/style.css?v=2", Some(files["style.css"].etag.as_bytes())).1,
+            asset
+        );
+        assert_eq!(cc("/app.3f2a9c1b.js", None).1, immutable);
+        assert_eq!(cc("/report-20201212.txt", None).1, asset);
+        assert_eq!(cc("/", None).1, Some(m.page_cc.clone()));
+        assert_eq!(cc(&format!("/?v={token}"), None).1, Some(m.page_cc.clone()));
+        assert!(fingerprinted("assets/main.0a1b2c3d4e.css") && fingerprinted("a-deadbeef12.js"));
+        assert!(
+            !fingerprinted("a.12345678.js")
+                && !fingerprinted("a-abcdefab.js")
+                && !fingerprinted("index.html")
+                && !fingerprinted("a.1b2c.js")
+        );
     }
 
     #[test]
