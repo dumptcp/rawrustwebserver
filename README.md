@@ -14,7 +14,7 @@ Run this on your server:
 curl -fsSL https://raw.githubusercontent.com/dumptcp/rawrustwebserver/main/install.sh | sudo sh
 ```
 
-It downloads the server, makes a folder for your website, and starts the server. The server also starts again after every reboot. When it's done, it prints where your website folder is: `/root/www` if you are logged in as root, or `www` in your own home folder (like `/home/ubuntu/www`) if you are not.
+It downloads the server, makes a folder for your website, and starts the server. The server also starts again after every reboot. If there is no ready-made download for your kind of machine, it builds the server instead, which takes a few minutes. When it's done, it prints where your website folder is: `/root/www` if you are logged in as root, or `www` in your own home folder (like `/home/ubuntu/www`) if you are not.
 
 To check, run:
 
