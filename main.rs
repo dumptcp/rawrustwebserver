@@ -1904,6 +1904,7 @@ fn main() {
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
     let mode_name = env_str("MODE", "cache-all");
     let Some(m) = Mode::named(&mode_name) else {
@@ -2114,11 +2115,13 @@ fn wait_for_shutdown_signal(reload: impl Fn()) {
                 let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
                 let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
                 let mut usr1 = signal(SignalKind::user_defined1()).expect("SIGUSR1 handler");
+                let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
                 loop {
                     tokio::select! {
                         _ = term.recv() => break,
                         _ = int.recv() => break,
                         _ = usr1.recv() => reload(),
+                        _ = hup.recv() => reload(),
                     }
                 }
             }
