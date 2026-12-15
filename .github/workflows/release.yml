@@ -13,7 +13,7 @@ concurrency: release
 
 env:
   NAME: rawstatic
-  TAG: build-${{ github.run_number }}
+  TAG: build-tmp-${{ github.run_number }}
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
 
@@ -59,7 +59,7 @@ jobs:
           cp "target/gnu/release/$NAME" "dist/$NAME-linux-${{ matrix.arch }}"
           cp "target/musl/release/$NAME" "dist/$NAME-linux-${{ matrix.arch }}-musl"
           for file in dist/*; do sha256sum "$file" | cut -d " " -f 1 > "$file.sha256"; done
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "Build $GITHUB_RUN_NUMBER" \
+          gh release create "$TAG" --target "$GITHUB_SHA" --title build \
             --notes "Ready-made programs for install.sh, built from $GITHUB_SHA." --prerelease || true
           gh release upload "$TAG" dist/* --clobber
 
@@ -67,11 +67,41 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - name: Mark the new build as the latest, and delete every older build
+      - name: Publish the build release
         run: |
-          gh release edit "$TAG" --prerelease=false --latest
-          for old in $(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^build-' || true); do
-            if [ "$old" != "$TAG" ]; then
+          assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          for file in \
+            "$NAME-linux-x86_64" \
+            "$NAME-linux-x86_64.sha256" \
+            "$NAME-linux-x86_64-musl" \
+            "$NAME-linux-x86_64-musl.sha256" \
+            "$NAME-linux-aarch64" \
+            "$NAME-linux-aarch64.sha256" \
+            "$NAME-linux-aarch64-musl" \
+            "$NAME-linux-aarch64-musl.sha256"
+          do
+            printf '%s\n' "$assets" | grep -qx "$file"
+          done
+          if gh release view build >/dev/null 2>&1; then
+            gh release edit "$TAG" --prerelease=false --latest --title build --target "$GITHUB_SHA"
+            gh release delete build --cleanup-tag -y
+          fi
+          gh release edit "$TAG" --tag build --title build --target "$GITHUB_SHA" --prerelease=false --latest
+          if gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq .ref >/dev/null 2>&1; then
+            gh api --method DELETE "repos/${GH_REPO}/git/refs/tags/${TAG}"
+          fi
+          for old in $(gh release list --limit 100 --json tagName --jq '.[].tagName'); do
+            if [ "$old" != "build" ]; then
               gh release delete "$old" --cleanup-tag -y
             fi
           done
+          for ref in $(gh api "repos/${GH_REPO}/git/matching-refs/tags" --jq '.[].ref'); do
+            tag=${ref#refs/tags/}
+            if [ "$tag" != "build" ]; then
+              gh api --method DELETE "repos/${GH_REPO}/git/refs/tags/${tag}" || true
+            fi
+          done
+          test "$(gh release list --limit 100 --json tagName,name,isLatest --jq '[.[] | select(.isLatest)] | .[0].tagName + " " + .[0].name + " " + (.[0].isLatest | tostring)')" = "build build true"
+          test "$(gh release list --limit 100 --json tagName --jq 'length')" = "1"
+          test "$(gh release view build --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
+          test "$(gh api "repos/${GH_REPO}/git/matching-refs/tags" --jq '[.[].ref] | join(" ")')" = "refs/tags/build"
