@@ -21,7 +21,7 @@ socket2 = { version = "0.6.7", features = ["all"] }
 tokio = { version = "1.54.2", features = ["rt", "net", "time", "io-util", "fs", "signal", "sync", "macros"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [profile.release]
 opt-level = 3
